@@ -1,0 +1,12 @@
+# Experiment tracking
+.cometml-runs/
+wandb/
+/notebooks/severstal-detection/
+
+# Experiment checkpoints
+checkpoints/
+*.ckpt
+
+# Models shipped with the application
+!/models/**/
+!/models/**/*.ckpt

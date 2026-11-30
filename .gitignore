@@ -3,8 +3,12 @@
 __pycache__/
 .ipynb_checkpoints/
 
-# Kaggle dataset
-/data/
+# Local datasets and emulator samples
+ml/data
+/line_simulator/samples/
 
 # macOS
 .DS_Store
+
+.env
+.env.mvp

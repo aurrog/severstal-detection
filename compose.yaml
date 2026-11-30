@@ -1,0 +1,135 @@
+x-runtime: &runtime
+  image: steelvision-mvp:local
+  build: .
+
+x-backend-env: &backend-env
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+  API_PROBE_TOKEN: ${API_PROBE_TOKEN:?Set API_PROBE_TOKEN}
+  LINE_1_COMMAND_TOKEN: ${LINE_1_COMMAND_TOKEN:?Set LINE_1_COMMAND_TOKEN}
+  LINE_1_CALLBACK_TOKEN: ${LINE_1_CALLBACK_TOKEN:?Set LINE_1_CALLBACK_TOKEN}
+  LINE_2_COMMAND_TOKEN: ${LINE_2_COMMAND_TOKEN:?Set LINE_2_COMMAND_TOKEN}
+  LINE_2_CALLBACK_TOKEN: ${LINE_2_CALLBACK_TOKEN:?Set LINE_2_CALLBACK_TOKEN}
+  LINE_DELIVERY_GRACE_SECONDS: ${LINE_DELIVERY_GRACE_SECONDS:-6}
+  MODEL_SHA256: ${MODEL_SHA256:?Set the classifier SHA-256}
+  PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8000}
+  COOKIE_SECURE: ${COOKIE_SECURE:-0}
+  DEFAULT_RUN_SECONDS: ${DEFAULT_RUN_SECONDS:-60}
+  MAX_RUN_SECONDS: ${MAX_RUN_SECONDS:-3600}
+  ACTIVATION_WINDOW_SECONDS: ${ACTIVATION_WINDOW_SECONDS:-8}
+  COMMAND_TIMEOUT_SECONDS: ${COMMAND_TIMEOUT_SECONDS:-3}
+  JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-30}
+
+x-line: &line
+  <<: *runtime
+  command: ["uvicorn", "line_simulator.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+    interval: 3s
+    timeout: 3s
+    retries: 5
+
+x-line-env: &line-env
+  LINE_API_URL: http://api:8000
+  LINE_IMAGES_DIR: /images
+  LINE_INTERVAL_SECONDS: ${LINE_INTERVAL_SECONDS:-2.5}
+  LINE_DELIVERY_GRACE_SECONDS: ${LINE_DELIVERY_GRACE_SECONDS:-6}
+
+services:
+  db:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: steelvision
+      POSTGRES_USER: steelvision
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U steelvision -d steelvision"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    <<: *runtime
+    command: ["sh", "-ec", "alembic upgrade head && python -m backend.app.seed"]
+    environment:
+      <<: *backend-env
+      OPERATOR_ONE_USERNAME: ${OPERATOR_ONE_USERNAME:?Set OPERATOR_ONE_USERNAME}
+      OPERATOR_ONE_PASSWORD: ${OPERATOR_ONE_PASSWORD:?Set OPERATOR_ONE_PASSWORD}
+      OPERATOR_TWO_USERNAME: ${OPERATOR_TWO_USERNAME:?Set OPERATOR_TWO_USERNAME}
+      OPERATOR_TWO_PASSWORD: ${OPERATOR_TWO_PASSWORD:?Set OPERATOR_TWO_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *runtime
+    command: ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
+    environment: *backend-env
+    volumes:
+      - originals:/data/originals
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; import urllib.request as u; r=u.Request('http://127.0.0.1:8000/health', headers={'Authorization': 'Bearer '+os.environ['API_PROBE_TOKEN']}); u.urlopen(r, timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    <<: *runtime
+    command: ["python", "-m", "backend.app.worker"]
+    environment: *backend-env
+    volumes:
+      - originals:/data/originals:ro
+      - type: bind
+        source: ${MODEL_FILE:?Set MODEL_FILE}
+        target: /models/model.onnx
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import time; from pathlib import Path; assert time.time() - Path('/tmp/steelvision-worker-ready').stat().st_mtime < 10"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  line-1:
+    <<: *line
+    environment:
+      <<: *line-env
+      LINE_ID: line-1
+      LINE_COMMAND_TOKEN: ${LINE_1_COMMAND_TOKEN:?Set LINE_1_COMMAND_TOKEN}
+      LINE_CALLBACK_TOKEN: ${LINE_1_CALLBACK_TOKEN:?Set LINE_1_CALLBACK_TOKEN}
+    volumes:
+      - type: bind
+        source: ${LINE_1_IMAGES:?Set LINE_1_IMAGES}
+        target: /images
+        read_only: true
+        bind:
+          create_host_path: false
+
+  line-2:
+    <<: *line
+    environment:
+      <<: *line-env
+      LINE_ID: line-2
+      LINE_COMMAND_TOKEN: ${LINE_2_COMMAND_TOKEN:?Set LINE_2_COMMAND_TOKEN}
+      LINE_CALLBACK_TOKEN: ${LINE_2_CALLBACK_TOKEN:?Set LINE_2_CALLBACK_TOKEN}
+    volumes:
+      - type: bind
+        source: ${LINE_2_IMAGES:?Set LINE_2_IMAGES}
+        target: /images
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  db-data:
+  originals:

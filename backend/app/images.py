@@ -1,0 +1,284 @@
+import re
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import file_digest
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile
+from typing import Annotated, BinaryIO
+from uuid import UUID, uuid4
+
+from anyio import to_thread
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import FileResponse
+from PIL import Image
+from sqlalchemy import and_, or_, select
+from sqlalchemy.dialects.postgresql import insert
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+
+from .auth import current_user, enforce_origin
+from .contracts import FrameAcknowledgement, FrameView
+from .db import ACTIVE_RUN, frames, inspections, runs, user_line_access
+from .errors import ApiError
+from .line_runs import internal, locked_line_run, mark_activated, operator_run, request_key
+
+MAX_FILE_BYTES = 25 * 1024 * 1024
+MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024
+FORMATS = {"JPEG": (".jpg", "image/jpeg"), "PNG": (".png", "image/png")}
+
+router = APIRouter(prefix="/api")
+
+
+def upload_schema(line: bool = False):
+    fields = {"file": {"type": "string", "format": "binary"}}
+    if line:
+        fields["sequence_no"] = {"type": "integer", "minimum": 1}
+    return {"requestBody": {"required": True, "content": {"multipart/form-data": {
+        "schema": {"type": "object", "properties": fields, "required": list(fields)},
+    }}}}
+
+
+@asynccontextmanager
+async def upload_form(request: Request, *, line: bool = False):
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
+        raise ApiError(415, "expected_multipart")
+    declared = request.headers.get("content-length")
+    if declared is not None and int(declared) > MAX_BODY_BYTES:
+        raise ApiError(413, "file_too_large")
+
+    async def bounded_stream():
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > MAX_BODY_BYTES:
+                raise ApiError(413, "file_too_large")
+            yield chunk
+
+    try:
+        form = await MultiPartParser(
+            request.headers, bounded_stream(), max_files=1, max_fields=int(line), max_part_size=128,
+        ).parse()
+    except MultiPartException as error:
+        raise ApiError(400, "invalid_multipart") from error
+
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise ApiError(422, "file_required")
+        if file.size is None or file.size > MAX_FILE_BYTES:
+            raise ApiError(413, "file_too_large")
+        sequence_no = None
+        if line:
+            value = form.get("sequence_no")
+            if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+                raise ApiError(422, "invalid_sequence_no")
+            sequence_no = int(value)
+            if sequence_no >= 2**63:
+                raise ApiError(422, "invalid_sequence_no")
+        yield file, sequence_no
+    finally:
+        await form.close()
+
+
+@dataclass(frozen=True)
+class ImageInfo:
+    extension: str
+    mime: str
+    width: int
+    height: int
+    sha256: str
+
+
+def inspect_image(file: BinaryIO, max_pixels: int) -> ImageInfo:
+    try:
+        with Image.open(file, formats=tuple(FORMATS)) as image:
+            width, height = image.size
+            if width * height > max_pixels:
+                raise ApiError(413, "image_dimensions_too_large")
+            extension, mime = FORMATS[image.format]
+            image.verify()
+        file.seek(0)
+        with Image.open(file, formats=tuple(FORMATS)) as image:
+            image.load()
+    except Image.DecompressionBombError as error:
+        raise ApiError(413, "image_dimensions_too_large") from error
+    except (OSError, SyntaxError, ValueError) as error:
+        raise ApiError(422, "invalid_image") from error
+    file.seek(0)
+    sha256 = file_digest(file, "sha256").hexdigest()
+    file.seek(0)
+    return ImageInfo(extension, mime, width, height, sha256)
+
+
+def save_original(directory: Path, filename: str, file: BinaryIO) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / filename
+    with NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as temp:
+        temp_path = Path(temp.name)
+        try:
+            copyfileobj(file, temp)
+            temp.close()
+            temp_path.replace(path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+    return path
+
+
+def register_frame(
+    engine, settings, file: UploadFile, received_at: datetime, *,
+    uploaded_by: UUID | None = None, key: str | None = None,
+    run_id: UUID | None = None, line_id: str | None = None, sequence_no: int | None = None,
+):
+    info = inspect_image(file.file, settings.max_pixels)
+    frame_id = uuid4()
+    path = save_original(settings.originals, f"{frame_id}{info.extension}", file.file)
+    if run_id is None:
+        same_request = and_(frames.c.uploaded_by == uploaded_by, frames.c.request_key == key)
+    else:
+        same_request = and_(frames.c.run_id == run_id, frames.c.sequence_no == sequence_no)
+
+    created = False
+    try:
+        with engine.begin() as conn:
+            run = locked_line_run(conn, line_id, run_id) if run_id else None
+            existing = conn.execute(select(frames).where(same_request)).mappings().one_or_none()
+            if existing is None:
+                if run is not None:
+                    now = datetime.now(UTC)
+                    if run["status"] not in ACTIVE_RUN or now >= run["finish_deadline"]:
+                        raise ApiError(409, "run_closed")
+                    if run["activation_dispatched_at"] is None:
+                        raise ApiError(409, "activation_not_sent")
+                    mark_activated(conn, run, now)
+                created_id = conn.scalar(insert(frames).values(
+                    id=frame_id, source="line" if run_id else "manual", run_id=run_id,
+                    sequence_no=sequence_no, uploaded_by=uploaded_by, request_key=key,
+                    received_at=received_at, path=path.name, mime=info.mime, size_bytes=file.size,
+                    width=info.width, height=info.height, sha256=info.sha256,
+                ).on_conflict_do_nothing().returning(frames.c.id))
+                if created_id is None:
+                    existing = conn.execute(select(frames).where(same_request)).mappings().one()
+                else:
+                    now = datetime.now(UTC)
+                    inspection_id = uuid4()
+                    conn.execute(inspections.insert().values(
+                        id=inspection_id, frame_id=frame_id, status="queued",
+                        model_version=settings.model_version, threshold=settings.threshold,
+                        queued_at=now, available_at=now,
+                    ))
+                    created = True
+            if existing is not None:
+                if existing["sha256"] != info.sha256:
+                    raise ApiError(409, "frame_payload_conflict")
+                frame_id = existing["id"]
+                inspection_id = conn.scalar(select(inspections.c.id).where(inspections.c.frame_id == frame_id))
+    except ApiError:
+        path.unlink(missing_ok=True)
+        raise
+    # The transaction outcome may be unknown after a database connection error.
+    # In that case, retain the candidate until its references can be checked.
+    if not created:
+        path.unlink(missing_ok=True)
+    return {"frame_id": frame_id, "inspection_id": inspection_id}, created
+
+
+@router.post("/uploads", status_code=202, response_model=FrameAcknowledgement,
+             dependencies=[Depends(enforce_origin)], openapi_extra=upload_schema())
+async def upload(request: Request, user=Depends(current_user), key: str = Depends(request_key)):
+    received_at = datetime.now(UTC)
+    async with upload_form(request) as (file, _):
+        result, _ = await to_thread.run_sync(lambda: register_frame(
+            request.app.state.engine, request.app.state.settings, file, received_at,
+            uploaded_by=user["id"], key=key,
+        ))
+    return result
+
+
+@internal.post("/{line_id}/runs/{run_id}/frames", status_code=201, response_model=FrameAcknowledgement,
+               responses={200: {"model": FrameAcknowledgement, "description": "Previously accepted frame"}},
+               openapi_extra=upload_schema(line=True))
+async def receive(line_id: str, run_id: UUID, request: Request, response: Response):
+    received_at = datetime.now(UTC)
+    async with upload_form(request, line=True) as (file, sequence_no):
+        result, created = await to_thread.run_sync(lambda: register_frame(
+            request.app.state.engine, request.app.state.settings, file, received_at,
+            line_id=line_id, run_id=run_id, sequence_no=sequence_no,
+        ))
+    if not created:
+        response.status_code = 200
+    return result
+
+
+def frame_query():
+    return select(
+        frames, inspections.c.id.label("inspection_id"),
+        inspections.c.status.label("inspection_status"), inspections.c.model_version, inspections.c.threshold,
+        inspections.c.probability, inspections.c.segmentation_status, inspections.c.attempts,
+        inspections.c.error_code, inspections.c.queued_at, inspections.c.started_at, inspections.c.finished_at,
+    ).select_from(frames.join(inspections))
+
+
+def frame_view(frame):
+    frame_fields = ("source", "run_id", "sequence_no", "mime", "size_bytes", "width", "height", "received_at")
+    result_fields = ("inspection_id", "model_version", "threshold", "probability", "segmentation_status",
+                     "attempts", "error_code", "queued_at", "started_at", "finished_at")
+    return {
+        "frame_id": frame["id"],
+        **{name: frame[name] for name in frame_fields},
+        "inspection": {"status": frame["inspection_status"], **{name: frame[name] for name in result_fields}},
+    }
+
+
+def readable_frame(conn, user_id, frame_id):
+    accessible_run = select(runs.c.id).join(user_line_access, user_line_access.c.line_id == runs.c.line_id)
+    accessible_run = accessible_run.where(user_line_access.c.user_id == user_id)
+    frame = conn.execute(frame_query().where(
+        frames.c.id == frame_id,
+        or_(frames.c.uploaded_by == user_id, frames.c.run_id.in_(accessible_run)),
+    )).mappings().one_or_none()
+    if frame is None:
+        raise ApiError(404, "frame_not_found")
+    return frame
+
+
+@router.get("/runs/{run_id}/frames", response_model=list[FrameView])
+def list_run_frames(
+    run_id: UUID, request: Request, user=Depends(current_user),
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    with request.app.state.engine.connect() as conn:
+        operator_run(conn, user["id"], run_id)
+        rows = conn.execute(frame_query().where(frames.c.run_id == run_id)
+                            .order_by(frames.c.sequence_no).limit(limit).offset(offset)).mappings()
+        return [frame_view(row) for row in rows]
+
+
+@router.get("/uploads", response_model=list[FrameView])
+def list_uploads(
+    request: Request, user=Depends(current_user),
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    with request.app.state.engine.connect() as conn:
+        rows = conn.execute(frame_query().where(frames.c.uploaded_by == user["id"])
+                            .order_by(frames.c.received_at.desc(), frames.c.id).limit(limit).offset(offset)).mappings()
+        return [frame_view(row) for row in rows]
+
+
+@router.get("/frames/{frame_id}", response_model=FrameView)
+def get_frame(frame_id: UUID, request: Request, user=Depends(current_user)):
+    with request.app.state.engine.connect() as conn:
+        return frame_view(readable_frame(conn, user["id"], frame_id))
+
+
+@router.get("/frames/{frame_id}/image")
+def original(frame_id: UUID, request: Request, user=Depends(current_user)):
+    with request.app.state.engine.connect() as conn:
+        frame = readable_frame(conn, user["id"], frame_id)
+    path = request.app.state.settings.originals / frame["path"]
+    if not path.is_file():
+        raise ApiError(503, "original_unavailable")
+    return FileResponse(path, media_type=frame["mime"], headers={"Cache-Control": "private, no-store"})

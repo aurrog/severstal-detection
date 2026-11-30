@@ -1,0 +1,11 @@
+**
+!.python-version
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!backend/
+!backend/**
+!line_simulator/
+!line_simulator/**
+line_simulator/samples/
+**/__pycache__/
