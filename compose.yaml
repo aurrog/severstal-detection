@@ -1,6 +1,8 @@
 x-runtime: &runtime
   image: steelvision-mvp:local
-  build: .
+  build:
+    context: .
+    target: runtime
 
 x-backend-env: &backend-env
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
@@ -65,7 +67,10 @@ services:
         condition: service_healthy
 
   api:
-    <<: *runtime
+    image: steelvision-mvp-web:local
+    build:
+      context: .
+      target: web
     command: ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"

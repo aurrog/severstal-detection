@@ -22,7 +22,7 @@ from .auth import current_user, enforce_origin
 from .contracts import FrameAcknowledgement, FrameView
 from .db import ACTIVE_RUN, frames, inspections, runs, user_line_access
 from .errors import ApiError
-from .line_runs import internal, locked_line_run, mark_activated, operator_run, request_key
+from .line_runs import access_for, internal, locked_line_run, mark_activated, operator_run, request_key
 from .masks import mask_directory
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -256,6 +256,23 @@ def readable_frame(conn, user_id, frame_id):
     if frame is None:
         raise ApiError(404, "frame_not_found")
     return frame
+
+
+@router.get("/lines/{line_id}/queue", response_model=list[FrameView])
+def list_line_queue(
+    line_id: str, request: Request, user=Depends(current_user),
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    with request.app.state.engine.connect() as conn:
+        access_for(conn, user["id"], line_id)
+        rows = conn.execute(frame_query().join(runs, runs.c.id == frames.c.run_id).where(
+            runs.c.line_id == line_id, inspections.c.status.in_(("queued", "processing")),
+        ).order_by(
+            (inspections.c.status == "processing").desc(),
+            inspections.c.available_at, inspections.c.id,
+        ).limit(limit).offset(offset)).mappings()
+        return [frame_view(row) for row in rows]
 
 
 @router.get("/runs/{run_id}/frames", response_model=list[FrameView])

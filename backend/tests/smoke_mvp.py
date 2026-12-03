@@ -89,6 +89,7 @@ def main():
         httpx.Client(base_url=base_url, timeout=15) as second,
     ):
         expect(first.get("/api/lines"), 401, "authentication_required")
+        expect(first.get("/api/lines/line-1/queue"), 401, "authentication_required")
         assert "SwaggerUIBundle" in expect(first.get("/docs"), 200).text
         schema = expect(first.get("/openapi.json"), 200).json()
         assert schema["paths"]["/api/session"]["post"]["tags"] == ["Аутентификация"]
@@ -107,6 +108,7 @@ def main():
             assert expect(client.get("/api/me"), 200).json()["username"] == username
         assert [line["line_id"] for line in expect(first.get("/api/lines"), 200).json()] == ["line-1", "line-2"]
         assert [line["line_id"] for line in expect(second.get("/api/lines"), 200).json()] == ["line-1"]
+        expect(second.get("/api/lines/line-2/queue"), 404, "line_not_found")
         expect(start(second, "line-2", 5, str(uuid4())), 404, "line_not_found")
 
         contenders = [(first, str(uuid4())), (second, str(uuid4()))]
@@ -143,6 +145,10 @@ def main():
         line_frames = wait_for(lambda: expect(first.get(f"{run_url}/frames"), 200).json(),
                                lambda rows: rows and rows[0]["inspection"]["status"] == "completed")
         line_frame = line_frames[0]
+        queue = expect(observer.get("/api/lines/line-1/queue"), 200).json()
+        assert all(frame["source"] == "line" and frame["inspection"]["status"] in {"queued", "processing"}
+                   for frame in queue)
+        assert line_frame["frame_id"] not in {frame["frame_id"] for frame in queue}
         frame_url = f"/api/frames/{line_frame['frame_id']}"
         source = expect(first.get(f"{frame_url}/image"), 200)
         expect(observer.get(frame_url), 200)

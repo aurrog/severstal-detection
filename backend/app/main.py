@@ -1,11 +1,13 @@
 import logging
 import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from secrets import token_urlsafe
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -68,6 +70,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             logger.warning("API readiness check failed: %s", type(error).__name__)
             raise ApiError(503, "api_not_ready") from error
         return {"message": "Service is working", "ready": True}
+
+    frontend = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if (frontend / "index.html").is_file() and (frontend / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="web-assets")
+
+        @app.get("/", include_in_schema=False)
+        @app.get("/login", include_in_schema=False)
+        @app.get("/uploads", include_in_schema=False)
+        @app.get("/lines/{line_id}", include_in_schema=False)
+        @app.get("/runs/{run_id}", include_in_schema=False)
+        @app.get("/frames/{frame_id}", include_in_schema=False)
+        def web_app():
+            return FileResponse(frontend / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 

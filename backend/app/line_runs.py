@@ -75,6 +75,7 @@ def public_run(run, user_id) -> dict:
 
 @router.get("/lines", response_model=list[LineView])
 def get_lines(request: Request, user=Depends(current_user)):
+    settings = request.app.state.settings
     with request.app.state.engine.connect() as conn:
         allowed = conn.execute(select(lines).join(user_line_access).where(
             user_line_access.c.user_id == user["id"],
@@ -83,8 +84,13 @@ def get_lines(request: Request, user=Depends(current_user)):
                               .where(user_line_access.c.user_id == user["id"], runs.c.status.in_(ACTIVE_RUN))
                               ).mappings().all()
     by_line = {run["line_id"]: public_run(run, user["id"]) for run in active}
-    return [{"line_id": line["id"], "name": line["name"], "active_run": by_line.get(line["id"])}
-            for line in allowed]
+    return [{
+        "line_id": line["id"],
+        "name": line["name"],
+        "active_run": by_line.get(line["id"]),
+        "default_duration_seconds": settings.default_duration,
+        "max_duration_seconds": settings.max_duration,
+    } for line in allowed]
 
 
 @router.get("/lines/{line_id}/runs", response_model=list[RunView])

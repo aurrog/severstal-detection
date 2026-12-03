@@ -33,6 +33,8 @@ class LineView(BaseModel):
     line_id: str
     name: str
     active_run: RunView | None
+    default_duration_seconds: int
+    max_duration_seconds: int
 
 
 class RunCounts(BaseModel):
