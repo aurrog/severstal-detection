@@ -37,6 +37,39 @@ def submit(client, key, content, filename="sample.jpg"):
                        headers={"Idempotency-Key": key})
 
 
+def check_masks(client, frame, denied_client=None):
+    inspection = frame["inspection"]
+    layers = inspection["masks"]
+    assert inspection["segmentation_error_code"] is None
+    assert inspection["classified_at"]
+    if inspection["probability"] < inspection["threshold"]:
+        assert inspection["segmentation_status"] == "skipped_below_threshold"
+        assert not layers
+        url = f"/api/frames/{frame['frame_id']}/masks/1"
+        expect(client.get(url), 404, "mask_not_found")
+        return []
+
+    assert inspection["segmentation_status"] == "completed"
+    assert inspection["segmentation_model_version"].startswith("baseline_unet_segmentator:")
+    assert [layer["class_id"] for layer in layers] == [1, 2, 3, 4]
+    contents = []
+    for layer in layers:
+        response = expect(client.get(layer["url"]), 200)
+        assert response.headers["content-type"] == "image/png"
+        assert response.headers["cache-control"] == "private, no-store"
+        with Image.open(BytesIO(response.content)) as mask:
+            assert mask.mode == "L"
+            assert mask.size == (layer["width"], layer["height"])
+            histogram = mask.histogram()
+            assert histogram[0] + histogram[255] == mask.width * mask.height
+            assert layer["area_pixels"] == histogram[255]
+            assert layer["area_fraction"] == histogram[255] / (mask.width * mask.height)
+        if denied_client is not None:
+            expect(denied_client.get(layer["url"]), 404, "frame_not_found")
+        contents.append(response.content)
+    return contents
+
+
 def jpeg_at_size(original, target):
     remainder = target - len(original)
     comments = bytearray()
@@ -59,6 +92,8 @@ def main():
         assert "SwaggerUIBundle" in expect(first.get("/docs"), 200).text
         schema = expect(first.get("/openapi.json"), 200).json()
         assert schema["paths"]["/api/session"]["post"]["tags"] == ["Аутентификация"]
+        mask_response = schema["paths"]["/api/frames/{frame_id}/masks/{class_id}"]["get"]["responses"]["200"]
+        assert "image/png" in mask_response["content"]
         expect(first.get("/api/me"), 401, "authentication_required")
         expect(first.post("/api/register", json={"username": "new", "password": "sample"}), 404)
         expect(first.post("/api/session", json={"username": "unknown", "password": "incorrect"}),
@@ -139,7 +174,7 @@ def main():
                           lambda frame: frame["inspection"]["status"] == "completed")
         assert abs(manual["inspection"]["probability"] - line_frame["inspection"]["probability"]) < 1e-7
         assert 0 <= manual["inspection"]["probability"] <= 1
-        assert manual["inspection"]["segmentation_status"] in {"unavailable", "skipped_below_threshold"}
+        assert check_masks(first, manual, second) == check_masks(observer, line_frame)
         assert expect(first.get(f"{private_url}/image"), 200).content == source.content
         for suffix in ("", "/image"):
             expect(second.get(private_url + suffix), 404, "frame_not_found")
@@ -161,6 +196,12 @@ def main():
         ended = wait_for(lambda: expect(first.get(run_2_url), 200).json(),
                          lambda current: current["status"] == "completed")
         assert ended["reason"] == "duration_elapsed"
+        line_2_frames = wait_for(
+            lambda: expect(first.get(f"{run_2_url}/frames"), 200).json(),
+            lambda rows: rows and all(row["inspection"]["status"] == "completed" for row in rows),
+        )
+        for frame in line_2_frames:
+            check_masks(first, frame, second)
         assert ended["counts"]["received"] > 0
         expect(first.delete("/api/session"), 204)
         expect(first.get("/api/lines"), 401, "authentication_required")

@@ -8,6 +8,7 @@ from line_simulator.protocol import WorkEnded
 
 RunStatus = Literal["starting", "running", "stopping", "completed", "stopped", "failed", "timed_out"]
 InspectionStatus = Literal["queued", "processing", "completed", "failed"]
+SegmentationStatus = Literal["unavailable", "skipped_below_threshold", "pending", "completed", "failed"]
 
 
 class Account(BaseModel):
@@ -56,17 +57,31 @@ class FrameAcknowledgement(BaseModel):
     inspection_id: UUID
 
 
+class MaskView(BaseModel):
+    class_id: Literal[1, 2, 3, 4]
+    width: int
+    height: int
+    area_pixels: int
+    area_fraction: float
+    url: str
+
+
 class InspectionView(BaseModel):
     inspection_id: UUID
     status: InspectionStatus
     model_version: str
     threshold: float
     probability: float | None
-    segmentation_status: Literal["unavailable", "skipped_below_threshold"] | None
+    segmentation_status: SegmentationStatus | None
+    segmentation_model_version: str | None
+    segmentation_threshold: float | None
+    segmentation_error_code: str | None
+    masks: list[MaskView]
     attempts: int
     error_code: str | None
     queued_at: datetime
     started_at: datetime | None
+    classified_at: datetime | None
     finished_at: datetime | None
 
 

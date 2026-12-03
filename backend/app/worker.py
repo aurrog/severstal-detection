@@ -2,32 +2,42 @@ import logging
 import signal
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from shutil import rmtree
 from threading import Event, Thread
 from uuid import uuid4
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from .classifier import Classifier, ImageDecodeError
+from .classifier import Classifier
 from .commands import control_line
 from .config import Settings
 from .db import connect, frames, inspections
+from .inference import ImageDecodeError
+from .masks import mask_directory, save_masks
+from .segmenter import SegmentationModelError, Segmenter
 
 logger = logging.getLogger(__name__)
 READY_FILE = Path("/tmp/steelvision-worker-ready")
 
 
 def claim(engine, settings):
+    segmentation_pending = inspections.c.segmentation_status == "pending"
+    stage_attempts = case((segmentation_pending, inspections.c.segmentation_attempts), else_=inspections.c.attempts)
     with engine.begin() as conn:
         now = datetime.now(UTC)
         expired = and_(inspections.c.status == "processing", inspections.c.lease_until <= now)
-        conn.execute(update(inspections).where(expired, inspections.c.attempts >= settings.max_attempts).values(
-            status="failed", error_code="lease_expired", finished_at=now, lease_until=None, lease_token=None,
+        conn.execute(update(inspections).where(expired, stage_attempts >= settings.max_attempts).values(
+            status="failed", finished_at=now, lease_until=None, lease_token=None,
+            error_code=case((segmentation_pending, "segmentation_failed"), else_="lease_expired"),
+            segmentation_status=case((segmentation_pending, "failed"), else_=inspections.c.segmentation_status),
+            segmentation_error_code=case((segmentation_pending, "lease_expired"),
+                                         else_=inspections.c.segmentation_error_code),
         ))
         job = conn.execute(
             select(inspections, frames.c.path).join(frames)
             .where(or_(and_(inspections.c.status == "queued", inspections.c.available_at <= now), expired),
-                   inspections.c.attempts < settings.max_attempts)
+                   stage_attempts < settings.max_attempts)
             .order_by(inspections.c.available_at, inspections.c.id)
             .limit(1).with_for_update(of=inspections, skip_locked=True)
         ).mappings().one_or_none()
@@ -35,26 +45,102 @@ def claim(engine, settings):
             return None
         lease_token = uuid4()
         attempts = job["attempts"] + 1
+        segmentation_attempts = job["segmentation_attempts"] + (job["segmentation_status"] == "pending")
         conn.execute(update(inspections).where(inspections.c.id == job["id"]).values(
             lease_token=lease_token, status="processing", attempts=attempts, started_at=now,
             lease_until=now + timedelta(seconds=settings.lease_seconds), error_code=None,
+            segmentation_attempts=segmentation_attempts, segmentation_error_code=None,
         ))
-    return {**job, "lease_token": lease_token, "attempts": attempts}
+    return {**job, "lease_token": lease_token, "attempts": attempts, "segmentation_attempts": segmentation_attempts}
 
 
-def finish(engine, job, **values):
+def save_with_lease(engine, job, **values):
     with engine.begin() as conn:
         now = datetime.now(UTC)
         result = conn.execute(update(inspections).where(
             inspections.c.id == job["id"], inspections.c.status == "processing",
             inspections.c.lease_token == job["lease_token"], inspections.c.lease_until > now,
-        ).values(lease_token=None, lease_until=None, **values))
+        ).values(**values))
     if not result.rowcount:
         logger.info("inspection=%s attempt=%s lease_lost", job["id"], job["attempts"])
     return bool(result.rowcount)
 
 
-def process(engine, settings, classifier, job):
+def finish(engine, job, **values):
+    return save_with_lease(engine, job, lease_token=None, lease_until=None, **values)
+
+
+def keep_segmentation_lease(engine, settings, job, done):
+    lease = timedelta(seconds=settings.lease_seconds)
+    while not done.wait(settings.lease_seconds / 3):
+        try:
+            if not save_with_lease(engine, job, lease_until=datetime.now(UTC) + lease):
+                return
+        except SQLAlchemyError as error:
+            logger.warning("inspection=%s lease_renewal_error=%s", job["id"], type(error).__name__)
+
+
+def fail_segmentation(engine, settings, job, code, *, retryable):
+    now = datetime.now(UTC)
+    attempts = job["segmentation_attempts"]
+    if retryable and attempts < settings.max_attempts:
+        values = {"status": "queued", "available_at": now + timedelta(seconds=2 ** (attempts - 1))}
+    else:
+        values = {"status": "failed", "segmentation_status": "failed",
+                  "error_code": "segmentation_failed", "finished_at": now}
+    if finish(engine, job, segmentation_error_code=code, **values):
+        logger.warning("inspection=%s segmentation_status=%s attempt=%s error=%s",
+                       job["id"], values["status"], attempts, code)
+
+
+def segment(engine, settings, segmenter, job):
+    if segmenter is None or job["segmentation_model_version"] != settings.segmentation_model_version:
+        fail_segmentation(engine, settings, job, "assigned_model_unavailable", retryable=False)
+        return
+
+    done = Event()
+    renewal = Thread(target=keep_segmentation_lease, args=(engine, settings, job, done), name="segmentation-lease")
+    renewal.start()
+    try:
+        try:
+            masks = segmenter.predict(settings.originals / job["path"], job["segmentation_threshold"])
+        except (FileNotFoundError, ImageDecodeError) as error:
+            code = "original_missing" if isinstance(error, FileNotFoundError) else "decode_failed"
+            fail_segmentation(engine, settings, job, code, retryable=False)
+            return
+        except SegmentationModelError as error:
+            logger.warning("inspection=%s segmentation_model_error=%s", job["id"], type(error.__cause__).__name__)
+            fail_segmentation(engine, settings, job, "model_unavailable", retryable=True)
+            return
+        except Exception as error:
+            logger.warning("inspection=%s segmentation_inference_error=%s", job["id"], type(error).__name__)
+            fail_segmentation(engine, settings, job, "inference_failed", retryable=True)
+            return
+
+        artifact = job["lease_token"]
+        directory = mask_directory(settings.masks, job["id"], artifact)
+        try:
+            layers = save_masks(directory, masks)
+        except OSError as error:
+            logger.warning("inspection=%s mask_storage_error=%s", job["id"], type(error).__name__)
+            fail_segmentation(engine, settings, job, "mask_storage_failed", retryable=True)
+            return
+        # Only the lease holder publishes this attempt's files through the database.
+        if finish(engine, job, status="completed", segmentation_status="completed",
+                  mask_artifact=artifact, masks=layers, finished_at=datetime.now(UTC)):
+            logger.info("inspection=%s segmentation_completed attempt=%s", job["id"], job["segmentation_attempts"])
+        else:
+            rmtree(directory, ignore_errors=True)
+    finally:
+        done.set()
+        renewal.join()
+
+
+def process(engine, settings, classifier, segmenter, job):
+    if job["segmentation_status"] == "pending":
+        segment(engine, settings, segmenter, job)
+        return
+
     probability = None
     error_code = None
     retryable = False
@@ -74,9 +160,17 @@ def process(engine, settings, classifier, job):
 
     now = datetime.now(UTC)
     if error_code is None:
-        segmentation = "unavailable" if probability >= job["threshold"] else "skipped_below_threshold"
+        if probability >= job["threshold"] and job["segmentation_model_version"] is not None:
+            checkpoint = {
+                "probability": probability, "classified_at": now,
+                "segmentation_status": "pending", "segmentation_attempts": 1,
+            }
+            if save_with_lease(engine, job, lease_until=now + timedelta(seconds=settings.lease_seconds), **checkpoint):
+                segment(engine, settings, segmenter, {**job, **checkpoint})
+            return
+        segmentation = "skipped_below_threshold" if probability < job["threshold"] else "unavailable"
         values = {"status": "completed", "probability": probability,
-                  "segmentation_status": segmentation, "finished_at": now}
+                  "segmentation_status": segmentation, "classified_at": now, "finished_at": now}
     elif retryable and job["attempts"] < settings.max_attempts:
         delay = timedelta(seconds=2 ** (job["attempts"] - 1))
         values = {"status": "queued", "error_code": error_code, "available_at": now + delay}
@@ -87,8 +181,11 @@ def process(engine, settings, classifier, job):
                     job["id"], values["status"], job["attempts"], error_code)
 
 
-def classify(engine, settings, shutdown):
+def process_inspections(engine, settings, shutdown):
     classifier = None
+    segmenter = None
+    if settings.segmentation_model_sha256 is not None:
+        segmenter = Segmenter(settings.segmentation_model_path, settings.segmentation_model_sha256)
     while not shutdown.is_set():
         if classifier is None:
             try:
@@ -104,7 +201,7 @@ def classify(engine, settings, shutdown):
             if job is None:
                 shutdown.wait(0.25)
             else:
-                process(engine, settings, classifier, job)
+                process(engine, settings, classifier, segmenter, job)
         except SQLAlchemyError as error:
             logger.warning("inspection_database_error=%s", type(error).__name__)
             READY_FILE.unlink(missing_ok=True)
@@ -131,7 +228,7 @@ def main():
     for controller in controllers:
         controller.start()
     try:
-        classify(engine, settings, shutdown)
+        process_inspections(engine, settings, shutdown)
     finally:
         shutdown.set()
         for controller in controllers:

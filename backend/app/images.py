@@ -23,6 +23,7 @@ from .contracts import FrameAcknowledgement, FrameView
 from .db import ACTIVE_RUN, frames, inspections, runs, user_line_access
 from .errors import ApiError
 from .line_runs import internal, locked_line_run, mark_activated, operator_run, request_key
+from .masks import mask_directory
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024
@@ -166,6 +167,10 @@ def register_frame(
                     conn.execute(inspections.insert().values(
                         id=inspection_id, frame_id=frame_id, status="queued",
                         model_version=settings.model_version, threshold=settings.threshold,
+                        segmentation_model_version=settings.segmentation_model_version,
+                        segmentation_threshold=(
+                            settings.segmentation_threshold if settings.segmentation_model_version else None
+                        ),
                         queued_at=now, available_at=now,
                     ))
                     created = True
@@ -216,18 +221,28 @@ def frame_query():
         frames, inspections.c.id.label("inspection_id"),
         inspections.c.status.label("inspection_status"), inspections.c.model_version, inspections.c.threshold,
         inspections.c.probability, inspections.c.segmentation_status, inspections.c.attempts,
-        inspections.c.error_code, inspections.c.queued_at, inspections.c.started_at, inspections.c.finished_at,
+        inspections.c.segmentation_model_version, inspections.c.segmentation_threshold,
+        inspections.c.segmentation_error_code, inspections.c.mask_artifact, inspections.c.masks,
+        inspections.c.error_code, inspections.c.queued_at, inspections.c.started_at,
+        inspections.c.classified_at, inspections.c.finished_at,
     ).select_from(frames.join(inspections))
 
 
 def frame_view(frame):
     frame_fields = ("source", "run_id", "sequence_no", "mime", "size_bytes", "width", "height", "received_at")
     result_fields = ("inspection_id", "model_version", "threshold", "probability", "segmentation_status",
-                     "attempts", "error_code", "queued_at", "started_at", "finished_at")
+                     "segmentation_model_version", "segmentation_threshold", "segmentation_error_code",
+                     "attempts", "error_code", "queued_at", "started_at", "classified_at", "finished_at")
+    masks = [
+        {**mask, "url": f"/api/frames/{frame['id']}/masks/{mask['class_id']}"}
+        for mask in frame["masks"] or []
+    ]
     return {
         "frame_id": frame["id"],
         **{name: frame[name] for name in frame_fields},
-        "inspection": {"status": frame["inspection_status"], **{name: frame[name] for name in result_fields}},
+        "inspection": {
+            "status": frame["inspection_status"], "masks": masks, **{name: frame[name] for name in result_fields},
+        },
     }
 
 
@@ -282,3 +297,20 @@ def original(frame_id: UUID, request: Request, user=Depends(current_user)):
     if not path.is_file():
         raise ApiError(503, "original_unavailable")
     return FileResponse(path, media_type=frame["mime"], headers={"Cache-Control": "private, no-store"})
+
+
+@router.get(
+    "/frames/{frame_id}/masks/{class_id}",
+    response_class=FileResponse,
+    responses={200: {"content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+def frame_mask(frame_id: UUID, class_id: int, request: Request, user=Depends(current_user)):
+    with request.app.state.engine.connect() as conn:
+        frame = readable_frame(conn, user["id"], frame_id)
+    if frame["mask_artifact"] is None or not any(mask["class_id"] == class_id for mask in frame["masks"]):
+        raise ApiError(404, "mask_not_found")
+    directory = mask_directory(request.app.state.settings.masks, frame["inspection_id"], frame["mask_artifact"])
+    path = directory / f"{class_id}.png"
+    if not path.is_file():
+        raise ApiError(503, "mask_unavailable")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, no-store"})
