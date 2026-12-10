@@ -1,4 +1,24 @@
-import type { InspectionStatus, RunStatus, SegmentationStatus } from "../api/operations";
+import type { InspectionStatus, Recommendation, ReviewDecision, RunStatus, SegmentationStatus } from "../api/operations";
+import type { Role } from "../types/auth";
+
+export const roleLabels: Record<Role, string> = {
+  operator: "Оператор",
+  engineer: "Инженер",
+  manager: "Менеджер",
+  admin: "Администратор",
+};
+
+export const reviewLabels: Record<ReviewDecision, string> = {
+  confirmed_defect: "Дефект подтверждён",
+  no_defect: "Дефект не подтверждён",
+  needs_recheck: "Нужна повторная проверка",
+};
+
+export const recommendationLabels: Record<Recommendation, string> = {
+  pending: "Ожидаем результат обработки",
+  no_defect: "Дефект по данным модели не выявлен",
+  review: "Проверить снимок вручную",
+};
 
 export const runLabels: Record<RunStatus, string> = {
   starting: "Запускается",

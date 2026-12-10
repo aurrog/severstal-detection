@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import auth, images, line_runs
+from . import admin, auth, images, line_runs, reports
 from .config import Settings
 from .db import connect
 from .errors import ApiError
@@ -46,6 +46,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(line_runs.router)
     app.include_router(images.router)
+    app.include_router(reports.router)
+    app.include_router(admin.router)
     app.include_router(line_runs.internal)
 
     @app.exception_handler(RequestValidationError)
@@ -78,6 +80,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         @app.get("/", include_in_schema=False)
         @app.get("/login", include_in_schema=False)
         @app.get("/uploads", include_in_schema=False)
+        @app.get("/journal", include_in_schema=False)
+        @app.get("/analytics", include_in_schema=False)
+        @app.get("/users", include_in_schema=False)
+        @app.get("/models", include_in_schema=False)
         @app.get("/lines/{line_id}", include_in_schema=False)
         @app.get("/runs/{run_id}", include_in_schema=False)
         @app.get("/frames/{frame_id}", include_in_schema=False)

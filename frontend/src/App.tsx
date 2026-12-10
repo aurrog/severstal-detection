@@ -6,6 +6,9 @@ import { FramePage, LinePage, RunPage } from "./pages/InspectionPages";
 import { LinesPage } from "./pages/LinesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { UploadsPage } from "./pages/UploadsPage";
+import { AnalyticsPage, JournalPage } from "./pages/ReportsPages";
+import { UsersPage } from "./pages/UsersPage";
+import { ModelsPage } from "./pages/ModelsPage";
 
 export function App() {
   const { pathname } = useLocation();
@@ -21,6 +24,10 @@ export function App() {
           <Route path="/runs/:runId" element={<RunPage />} />
           <Route path="/frames/:frameId" element={<FramePage key={pathname} />} />
           <Route path="/uploads" element={<UploadsPage />} />
+          <Route path="/journal" element={<JournalPage />} />
+          <Route path="/analytics" element={<AnalyticsPage />} />
+          <Route path="/users" element={<UsersPage />} />
+          <Route path="/models" element={<ModelsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

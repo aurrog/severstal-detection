@@ -62,6 +62,8 @@ class Settings:
     segmentation_model_path: Path = Path("/models/segmenter.onnx")
     segmentation_model_sha256: str | None = None
     segmentation_threshold: float = 0.5
+    model_store: Path = Path("/data/model-versions")
+    mlflow_url: str | None = None
 
     @property
     def model_version(self) -> str:
@@ -115,6 +117,8 @@ class Settings:
                 if segmentation_sha256 is not None else None
             ),
             segmentation_threshold=positive_float("SEGMENTATION_THRESHOLD", "0.5"),
+            model_store=Path(os.getenv("MODEL_STORE", "/data/model-versions")),
+            mlflow_url=os.getenv("MLFLOW_TRACKING_URI") or None,
         )
         if not 1 <= settings.default_duration <= settings.max_duration <= 86400:
             raise ValueError("Run durations must be ordered and between 1 and 86400 seconds")

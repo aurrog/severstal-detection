@@ -18,7 +18,9 @@ function readDuration(storageKey: string, line: Line): string {
   return String(line.default_duration_seconds);
 }
 
-function LineRow({ line, userId, refresh }: { line: Line; userId: string; refresh: () => void }) {
+function LineRow({ line, userId, canOperate, refresh }: {
+  line: Line; userId: string; canOperate: boolean; refresh: () => void;
+}) {
   const { line_id, name, active_run: run } = line;
   const formId = `start-${line_id}`;
   const storageKey = `steelvision:duration:${userId}:${line_id}`;
@@ -74,7 +76,7 @@ function LineRow({ line, userId, refresh }: { line: Line; userId: string; refres
     <tr>
       <th scope="row">{name}</th>
       <td>{run ? runLabels[run.status] : "Свободна"}</td>
-      <td>
+      {canOperate && <td>
         <form id={formId} onSubmit={start}>
           <input
             className="duration"
@@ -89,8 +91,8 @@ function LineRow({ line, userId, refresh }: { line: Line; userId: string; refres
             onChange={(event) => setRunDuration(event.target.value)}
           />
         </form>
-      </td>
-      <td>
+      </td>}
+      {canOperate && <td>
         <div className="actions">
           <button type="submit" form={formId} disabled={busy || !!run}>Запустить</button>
           <button
@@ -100,7 +102,7 @@ function LineRow({ line, userId, refresh }: { line: Line; userId: string; refres
           >Остановить</button>
         </div>
         {error && <p className="row-error" role="alert">{error}</p>}
-      </td>
+      </td>}
       <td><Link to={`/lines/${encodeURIComponent(line_id)}`} aria-label={`Очередь (${name})`}>Очередь</Link></td>
     </tr>
   );
@@ -108,6 +110,7 @@ function LineRow({ line, userId, refresh }: { line: Line; userId: string; refres
 
 export function LinesPage() {
   const { user } = useAuth();
+  const canOperate = user?.role === "operator";
   const { data: lines, error, refresh } = usePolling(getLines);
   return (
     <>
@@ -122,13 +125,13 @@ export function LinesPage() {
               <tr>
                 <th scope="col">Линия</th>
                 <th scope="col">Состояние</th>
-                <th scope="col">Длительность запуска, с</th>
-                <th scope="col">Управление</th>
+                {canOperate && <th scope="col">Длительность запуска, с</th>}
+                {canOperate && <th scope="col">Управление</th>}
                 <th scope="col">Снимки</th>
               </tr>
             </thead>
             <tbody>
-              {lines.map((line) => <LineRow key={line.line_id} line={line} userId={user.id} refresh={refresh} />)}
+              {lines.map((line) => <LineRow key={line.line_id} line={line} userId={user.id} canOperate={canOperate} refresh={refresh} />)}
             </tbody>
           </table>
         </div>
