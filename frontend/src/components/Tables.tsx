@@ -48,7 +48,7 @@ export function FrameList({ fetchPage, empty, queue = false, label }: {
                     {frame.sequence_no === null ? `Снимок ${frame.frame_id.slice(0, 8)}` : `Кадр №${frame.sequence_no}`}
                   </Link></td>
                   <td>{formatDate(frame.received_at)}</td>
-                  <td>{inspectionLabels[frame.inspection.status]}</td>
+                  <td><span className="signal" data-state={frame.inspection.status}>{inspectionLabels[frame.inspection.status]}</span></td>
                   {!queue && <td>{frame.inspection.probability === null ? "—" : formatPercent(frame.inspection.probability)}</td>}
                 </tr>
               ))}

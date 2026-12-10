@@ -5,7 +5,7 @@ import { imageUrl, saveReview } from "../api/operations";
 import type { FrameDetails, Review, ReviewDecision } from "../api/operations";
 import { formatDate, formatPercent, reviewLabels } from "../lib/labels";
 
-const colors = ["#d42424", "#ffae11", "#00b073", "#7154f4"];
+const colors = ["#d42424", "#ffae11", "#00b073", "#3f79dc"];
 
 export function ImageLayers({ frame }: { frame: FrameDetails }) {
   const [enabled, setEnabled] = useState<number[]>([]);
@@ -107,7 +107,7 @@ function ReviewForm({ frameId, latest, onSaved }: { frameId: string; latest?: Re
 export function EngineeringReview({ frame, refresh }: { frame: FrameDetails; refresh: () => void }) {
   const latest = frame.reviews[0];
   return (
-    <section>
+    <section className="panel">
       <h2>Решение инженера</h2>
       {latest && <>
         <p>{reviewLabels[latest.decision]} · {latest.reviewer} · {formatDate(latest.created_at)}</p>

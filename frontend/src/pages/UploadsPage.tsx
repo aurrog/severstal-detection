@@ -77,7 +77,7 @@ export function UploadsPage() {
   return (
     <>
       <h1>{canUpload ? "Ручная загрузка" : "Мои загрузки"}</h1>
-      {canUpload && <form className="fields" onSubmit={(event) => void submit(event)} aria-busy={busy}>
+      {canUpload && <form className="fields panel" onSubmit={(event) => void submit(event)} aria-busy={busy}>
         <label>
           Изображения JPEG или PNG, до 25 МБ каждое
           <input

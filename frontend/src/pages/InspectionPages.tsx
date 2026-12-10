@@ -31,7 +31,7 @@ function RunHistory({ fetchPage }: { fetchPage: PageRequest<Run> }) {
                 <tr key={run.run_id}>
                   <td><Link to={`/runs/${run.run_id}`}>{formatDate(run.created_at)}</Link></td>
                   <td>{run.duration_seconds}</td>
-                  <td>{runLabels[run.status]}</td>
+                  <td><span className="signal" data-state={run.status}>{runLabels[run.status]}</span></td>
                 </tr>
               ))}
             </tbody>
@@ -142,30 +142,36 @@ export function FramePage() {
       {!frame && !error && <p role="status">Загрузка…</p>}
       {frame && result && (
         <>
-          <p>{frame.source === "manual" ? "Ручная загрузка" : "Производственная линия"} · {formatDate(frame.received_at)}</p>
-          {(frame.sheet_id || frame.batch_id || frame.captured_at) && (
-            <dl className="counts">
-              {frame.sheet_id && <div><dt>Лист</dt><dd>{frame.sheet_id}</dd></div>}
-              {frame.batch_id && <div><dt>Партия</dt><dd>{frame.batch_id}</dd></div>}
-              {frame.captured_at && <div><dt>Время съёмки</dt><dd>{formatDate(frame.captured_at)}</dd></div>}
-            </dl>
-          )}
-          <ImageLayers frame={frame} />
-          <p>Статус проверки: {inspectionLabels[result.status]}</p>
-          {result.error_code && <p>Код ошибки: {result.error_code}</p>}
-          {result.probability !== null && <p>
-            Вероятность дефекта: {formatPercent(result.probability)} · Порог: {formatPercent(result.threshold)}
-          </p>}
-          <p className="model-version">Версия классификатора: {result.model_version}</p>
-          <p>Рекомендация модели: {recommendationLabels[frame.recommendation]}</p>
-          {result.segmentation_status && <p>Сегментация: {segmentationLabels[result.segmentation_status]}</p>}
-          {result.forced_segmentation_requested_at && <p>Запрошена вручную {formatDate(result.forced_segmentation_requested_at)}</p>}
-          {frame.can_force_segmentation && <button type="button" disabled={forcing} onClick={() => void segment()}>
-            {forcing ? "Отправка…" : "Принудительно сегментировать"}
-          </button>}
-          {accepted && <p role="status">Запрос на сегментацию принят.</p>}
-          {forceError && <p role="alert">{forceError}</p>}
-          {result.segmentation_error_code && <p>Код ошибки сегментации: {result.segmentation_error_code}</p>}
+          <p className="frame-meta">{frame.source === "manual" ? "Ручная загрузка" : "Производственная линия"} · {formatDate(frame.received_at)}</p>
+          <div className="frame-grid">
+            <section className="panel">
+              <h2>Снимок и маски</h2>
+              <ImageLayers frame={frame} />
+            </section>
+            <section className="panel">
+              <h2>Результат проверки</h2>
+              <dl className="frame-info">
+                <div><dt>Статус</dt><dd><span className="signal" data-state={result.status}>{inspectionLabels[result.status]}</span></dd></div>
+                {result.error_code && <div><dt>Код ошибки</dt><dd>{result.error_code}</dd></div>}
+                {result.probability !== null && <div><dt>Вероятность дефекта</dt><dd>{formatPercent(result.probability)} · Порог {formatPercent(result.threshold)}</dd></div>}
+                <div><dt>Рекомендация модели</dt><dd>{recommendationLabels[frame.recommendation]}</dd></div>
+                {result.segmentation_status && <div><dt>Сегментация</dt><dd>{segmentationLabels[result.segmentation_status]}</dd></div>}
+                {result.forced_segmentation_requested_at && <div><dt>Запрошена вручную</dt><dd>{formatDate(result.forced_segmentation_requested_at)}</dd></div>}
+                {result.segmentation_error_code && <div><dt>Код ошибки сегментации</dt><dd>{result.segmentation_error_code}</dd></div>}
+                <div><dt>Версия классификатора</dt><dd><code>{result.model_version}</code></dd></div>
+                {frame.sheet_id && <div><dt>Лист</dt><dd>{frame.sheet_id}</dd></div>}
+                {frame.batch_id && <div><dt>Партия</dt><dd>{frame.batch_id}</dd></div>}
+                {frame.captured_at && <div><dt>Время съёмки</dt><dd>{formatDate(frame.captured_at)}</dd></div>}
+              </dl>
+              {frame.can_force_segmentation && <div className="actions">
+                <button className="button-primary" type="button" disabled={forcing} onClick={() => void segment()}>
+                  {forcing ? "Отправка…" : "Принудительно сегментировать"}
+                </button>
+              </div>}
+              {accepted && <p role="status">Запрос на сегментацию принят.</p>}
+              {forceError && <p role="alert">{forceError}</p>}
+            </section>
+          </div>
           {frame.line_id && <EngineeringReview frame={frame} refresh={refresh} />}
         </>
       )}

@@ -189,11 +189,11 @@ it("удаляет только выбранный аккаунт после я�
     throw new Error(`Unexpected request ${url}`);
   });
   const user = renderApp("/users");
-  const ownSummary = await screen.findByText("admin · Администратор", { selector: "summary" });
+  const ownSummary = await screen.findByText("admin", { selector: "summary strong" });
   await user.click(ownSummary);
-  expect(within(ownSummary.parentElement!).queryByRole("button", { name: "Удалить аккаунт" })).not.toBeInTheDocument();
+  expect(within(ownSummary.closest("details")!).queryByRole("button", { name: "Удалить аккаунт" })).not.toBeInTheDocument();
 
-  await user.click(screen.getByText("operator1 · Оператор", { selector: "summary" }));
+  await user.click(screen.getByText("operator1", { selector: "summary strong" }));
   await user.click(screen.getByRole("button", { name: "Удалить аккаунт" }));
   await user.click(screen.getByRole("button", { name: "Отмена" }));
   expect(deleted).toBe(false);
@@ -201,6 +201,6 @@ it("удаляет только выбранный аккаунт после я�
   await user.click(screen.getByRole("button", { name: "Подтвердить удаление" }));
 
   expect(await screen.findByText("Аккаунт operator1 удалён.")).toBeVisible();
-  await waitFor(() => expect(screen.queryByText("operator1 · Оператор", { selector: "summary" })).not.toBeInTheDocument());
-  expect(screen.getByText("admin · Администратор", { selector: "summary" })).toBeVisible();
+  await waitFor(() => expect(screen.queryByText("operator1", { selector: "summary strong" })).not.toBeInTheDocument());
+  expect(screen.getByText("admin", { selector: "summary strong" })).toBeVisible();
 });

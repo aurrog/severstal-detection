@@ -93,7 +93,7 @@ function AccountForm({ lines, account, own, onSaved, onDeleted }: {
           {account ? "Сохранить доступ" : "Создать пользователя"}
         </button>
         {account && !own && !confirmingDeletion && (
-          <button type="button" disabled={busy} onClick={() => {
+          <button type="button" className="danger" disabled={busy} onClick={() => {
             setError("");
             setMessage("");
             setConfirmingDeletion(true);
@@ -104,7 +104,7 @@ function AccountForm({ lines, account, own, onSaved, onDeleted }: {
         <div>
           <p>Удалить аккаунт <strong>{account.username}</strong>? Пользователь потеряет доступ к системе.</p>
           <div className="actions">
-            <button type="button" disabled={busy} onClick={() => void remove()}>Подтвердить удаление</button>
+            <button type="button" className="danger" disabled={busy} onClick={() => void remove()}>Подтвердить удаление</button>
             <button type="button" disabled={busy} onClick={() => {
               setError("");
               setConfirmingDeletion(false);
@@ -127,20 +127,32 @@ function AdminDirectory({ userId }: { userId: string }) {
       {notice && <p role="status">{notice}</p>}
       {!data && !error && <p role="status">Загрузка…</p>}
       {data && <>
-        <section>
-          <h2>Учётные записи</h2>
-          {data.users.map((account) => (
-            <details className="account-row" key={account.id}>
-              <summary>{account.username} · {roleLabels[account.role]}</summary>
-              <AccountForm lines={data.lines} account={account} own={userId === account.id} onSaved={refresh}
-                onDeleted={(deleted) => { setNotice(`Аккаунт ${deleted.username} удалён.`); refresh(); }} />
-            </details>
-          ))}
-        </section>
-        <section>
-          <h2>Новый пользователь</h2>
-          <AccountForm lines={data.lines} onSaved={refresh} />
-        </section>
+        <dl className="counts">
+          <div><dt>Операторы</dt><dd>{data.users.filter(({ role }) => role === "operator").length}</dd></div>
+          <div><dt>Инженеры</dt><dd>{data.users.filter(({ role }) => role === "engineer").length}</dd></div>
+          <div><dt>Менеджеры</dt><dd>{data.users.filter(({ role }) => role === "manager").length}</dd></div>
+          <div><dt>Администраторы</dt><dd>{data.users.filter(({ role }) => role === "admin").length}</dd></div>
+        </dl>
+        <div className="admin-grid">
+          <section className="panel">
+            <h2>Учётные записи</h2>
+            {data.users.map((account) => (
+              <details className="account-row" key={account.id}>
+                <summary>
+                  <strong>{account.username}</strong>
+                  <span>{roleLabels[account.role]}</span>
+                  <span className="muted line-count">Линий: {account.line_ids.length}</span>
+                </summary>
+                <AccountForm lines={data.lines} account={account} own={userId === account.id} onSaved={refresh}
+                  onDeleted={(deleted) => { setNotice(`Аккаунт ${deleted.username} удалён.`); refresh(); }} />
+              </details>
+            ))}
+          </section>
+          <section className="panel">
+            <h2>Новый пользователь</h2>
+            <AccountForm lines={data.lines} onSaved={refresh} />
+          </section>
+        </div>
       </>}
     </>
   );

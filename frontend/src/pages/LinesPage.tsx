@@ -75,7 +75,7 @@ function LineRow({ line, userId, canOperate, refresh }: {
   return (
     <tr>
       <th scope="row">{name}</th>
-      <td>{run ? runLabels[run.status] : "Свободна"}</td>
+      <td><span className="signal" data-state={run?.status}>{run ? runLabels[run.status] : "Свободна"}</span></td>
       {canOperate && <td>
         <form id={formId} onSubmit={start}>
           <input
@@ -114,13 +114,16 @@ export function LinesPage() {
   const { data: lines, error, refresh } = usePolling(getLines);
   return (
     <>
-      <h1>Производственные линии</h1>
+      <div className="page-heading">
+        <h1>Производственные линии</h1>
+        {lines && <p>Назначено: {lines.length} · Активные запуски: {lines.filter((line) => line.active_run).length}</p>}
+      </div>
       {error && <p role="alert">{error}</p>}
       {!lines && !error && <p role="status">Загрузка…</p>}
       {lines?.length === 0 && <p>Вам пока не назначены линии.</p>}
       {user && !!lines?.length && (
         <div className="table-scroll">
-          <table>
+          <table aria-label="Производственные линии">
             <thead>
               <tr>
                 <th scope="col">Линия</th>

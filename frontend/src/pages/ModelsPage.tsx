@@ -49,7 +49,7 @@ function VersionTable({ kind, catalog, refresh }: { kind: ModelKind; catalog: Mo
               <th scope="row">{version.registry_version}</th>
               <td><code title={version.sha256}>{version.sha256.slice(0, 12)}</code></td>
               <td>{formatPercent(version.threshold)}</td><td>{formatDate(version.created_at)}</td>
-              <td>{catalog.active[kind] === version.id ? "Активна" : (
+              <td>{catalog.active[kind] === version.id ? <span className="signal" data-state="active">Активна</span> : (
                 <button type="button" disabled={busy} onClick={() => void activate(version.id)}>Активировать</button>
               )}</td>
             </tr>
