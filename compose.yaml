@@ -1,5 +1,5 @@
 x-runtime: &runtime
-  image: steelvision-mvp:local
+  image: ${STEELVISION_RUNTIME_IMAGE:-steelvision-mvp:local}
   build:
     context: .
     target: runtime
@@ -89,7 +89,7 @@ services:
         condition: service_healthy
 
   api:
-    image: steelvision-mvp-web:local
+    image: ${STEELVISION_WEB_IMAGE:-steelvision-mvp-web:local}
     build:
       context: .
       target: web

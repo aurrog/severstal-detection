@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 python_bin=${ACCEPTANCE_PYTHON:-python3}
 port=${ACCEPTANCE_PORT:-18083}
 restore_port=${ACCEPTANCE_RESTORE_PORT:-18084}
-env_file=.env.mvp.example
+env_file=${ACCEPTANCE_ENV_FILE:-.env.mvp.example}
 project="steelvision-acceptance-$(date +%s)-$$"
 restored="${project}-restore"
 origin="http://localhost:$port"
@@ -15,7 +15,7 @@ evidence=${ACCEPTANCE_REPORT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/steelvision-repor
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/steelvision-acceptance.XXXXXX")
 mkdir -p "$evidence"
 
-# The versioned example file supplies isolated test credentials and fixture paths.
+# Load credentials and fixture paths for the isolated stacks.
 set -a
 source "$env_file"
 set +a
