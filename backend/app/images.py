@@ -13,31 +13,46 @@ from anyio import to_thread
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import FileResponse
 from PIL import Image
-from sqlalchemy import and_, or_, select
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .auth import current_user, enforce_origin
-from .contracts import FrameAcknowledgement, FrameView
-from .db import ACTIVE_RUN, frames, inspections, runs, user_line_access
+from .audit import record_event
+from .auth import assigned_lines, current_user, enforce_origin, lock_active_user, operator, require_operator
+from .contracts import FrameAcknowledgement, FrameDetails, FrameView
+from .db import ACTIVE_RUN, engineering_reviews, frames, inspections, runs, segmentation_requests
 from .errors import ApiError
 from .line_runs import access_for, internal, locked_line_run, mark_activated, operator_run, request_key
 from .masks import mask_directory
+from .registry import model_profile
+from .reviews import ReviewInput, can_review, history
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024
 FORMATS = {"JPEG": (".jpg", "image/jpeg"), "PNG": (".png", "image/png")}
 
 router = APIRouter(prefix="/api")
+FRAME_SOURCE = frames.join(inspections).outerjoin(runs)
+
+
+class FrameMetadata(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    sheet_id: str | None = Field(default=None, min_length=1, max_length=80)
+    batch_id: str | None = Field(default=None, min_length=1, max_length=80)
+    captured_at: AwareDatetime | None = None
 
 
 def upload_schema(line: bool = False):
     fields = {"file": {"type": "string", "format": "binary"}}
+    required = ["file"]
     if line:
         fields["sequence_no"] = {"type": "integer", "minimum": 1}
+        required.append("sequence_no")
+    fields.update(FrameMetadata.model_json_schema()["properties"])
     return {"requestBody": {"required": True, "content": {"multipart/form-data": {
-        "schema": {"type": "object", "properties": fields, "required": list(fields)},
+        "schema": {"type": "object", "properties": fields, "required": required},
     }}}}
 
 
@@ -59,7 +74,8 @@ async def upload_form(request: Request, *, line: bool = False):
 
     try:
         form = await MultiPartParser(
-            request.headers, bounded_stream(), max_files=1, max_fields=int(line), max_part_size=128,
+            request.headers, bounded_stream(), max_files=1,
+            max_fields=len(FrameMetadata.model_fields) + int(line), max_part_size=512,
         ).parse()
     except MultiPartException as error:
         raise ApiError(400, "invalid_multipart") from error
@@ -78,7 +94,18 @@ async def upload_form(request: Request, *, line: bool = False):
             sequence_no = int(value)
             if sequence_no >= 2**63:
                 raise ApiError(422, "invalid_sequence_no")
-        yield file, sequence_no
+        fields = {}
+        for field in FrameMetadata.model_fields:
+            values = form.getlist(field)
+            if values:
+                if len(values) != 1 or not isinstance(values[0], str):
+                    raise ApiError(422, "invalid_frame_metadata")
+                fields[field] = values[0]
+        try:
+            metadata = FrameMetadata.model_validate(fields)
+        except ValidationError as error:
+            raise ApiError(422, "invalid_frame_metadata") from error
+        yield file, sequence_no, metadata
     finally:
         await form.close()
 
@@ -128,13 +155,14 @@ def save_original(directory: Path, filename: str, file: BinaryIO) -> Path:
 
 
 def register_frame(
-    engine, settings, file: UploadFile, received_at: datetime, *,
+    engine, settings, file: UploadFile, received_at: datetime, metadata: FrameMetadata, *,
     uploaded_by: UUID | None = None, key: str | None = None,
     run_id: UUID | None = None, line_id: str | None = None, sequence_no: int | None = None,
 ):
     info = inspect_image(file.file, settings.max_pixels)
     frame_id = uuid4()
     path = save_original(settings.originals, f"{frame_id}{info.extension}", file.file)
+    metadata_values = metadata.model_dump()
     if run_id is None:
         same_request = and_(frames.c.uploaded_by == uploaded_by, frames.c.request_key == key)
     else:
@@ -143,6 +171,8 @@ def register_frame(
     created = False
     try:
         with engine.begin() as conn:
+            if uploaded_by is not None:
+                require_operator(lock_active_user(conn, uploaded_by))
             run = locked_line_run(conn, line_id, run_id) if run_id else None
             existing = conn.execute(select(frames).where(same_request)).mappings().one_or_none()
             if existing is None:
@@ -157,26 +187,26 @@ def register_frame(
                     id=frame_id, source="line" if run_id else "manual", run_id=run_id,
                     sequence_no=sequence_no, uploaded_by=uploaded_by, request_key=key,
                     received_at=received_at, path=path.name, mime=info.mime, size_bytes=file.size,
-                    width=info.width, height=info.height, sha256=info.sha256,
+                    width=info.width, height=info.height, sha256=info.sha256, **metadata_values,
                 ).on_conflict_do_nothing().returning(frames.c.id))
                 if created_id is None:
                     existing = conn.execute(select(frames).where(same_request)).mappings().one()
                 else:
                     now = datetime.now(UTC)
                     inspection_id = uuid4()
+                    (classifier, threshold), (segmenter, mask_threshold) = model_profile(conn, settings)
                     conn.execute(inspections.insert().values(
                         id=inspection_id, frame_id=frame_id, status="queued",
-                        model_version=settings.model_version, threshold=settings.threshold,
-                        segmentation_model_version=settings.segmentation_model_version,
-                        segmentation_threshold=(
-                            settings.segmentation_threshold if settings.segmentation_model_version else None
-                        ),
+                        model_version=classifier, threshold=threshold, segmentation_model_version=segmenter,
+                        segmentation_threshold=mask_threshold if segmenter else None,
                         queued_at=now, available_at=now,
                     ))
                     created = True
             if existing is not None:
                 if existing["sha256"] != info.sha256:
                     raise ApiError(409, "frame_payload_conflict")
+                if any(existing[field] != value for field, value in metadata_values.items()):
+                    raise ApiError(409, "frame_metadata_conflict")
                 frame_id = existing["id"]
                 inspection_id = conn.scalar(select(inspections.c.id).where(inspections.c.frame_id == frame_id))
     except ApiError:
@@ -191,11 +221,11 @@ def register_frame(
 
 @router.post("/uploads", status_code=202, response_model=FrameAcknowledgement,
              dependencies=[Depends(enforce_origin)], openapi_extra=upload_schema())
-async def upload(request: Request, user=Depends(current_user), key: str = Depends(request_key)):
+async def upload(request: Request, user=Depends(operator), key: str = Depends(request_key)):
     received_at = datetime.now(UTC)
-    async with upload_form(request) as (file, _):
+    async with upload_form(request) as (file, _, metadata):
         result, _ = await to_thread.run_sync(lambda: register_frame(
-            request.app.state.engine, request.app.state.settings, file, received_at,
+            request.app.state.engine, request.app.state.settings, file, received_at, metadata,
             uploaded_by=user["id"], key=key,
         ))
     return result
@@ -206,9 +236,9 @@ async def upload(request: Request, user=Depends(current_user), key: str = Depend
                openapi_extra=upload_schema(line=True))
 async def receive(line_id: str, run_id: UUID, request: Request, response: Response):
     received_at = datetime.now(UTC)
-    async with upload_form(request, line=True) as (file, sequence_no):
+    async with upload_form(request, line=True) as (file, sequence_no, metadata):
         result, created = await to_thread.run_sync(lambda: register_frame(
-            request.app.state.engine, request.app.state.settings, file, received_at,
+            request.app.state.engine, request.app.state.settings, file, received_at, metadata,
             line_id=line_id, run_id=run_id, sequence_no=sequence_no,
         ))
     if not created:
@@ -218,20 +248,23 @@ async def receive(line_id: str, run_id: UUID, request: Request, response: Respon
 
 def frame_query():
     return select(
-        frames, inspections.c.id.label("inspection_id"),
+        frames, runs.c.line_id, inspections.c.id.label("inspection_id"),
         inspections.c.status.label("inspection_status"), inspections.c.model_version, inspections.c.threshold,
         inspections.c.probability, inspections.c.segmentation_status, inspections.c.attempts,
         inspections.c.segmentation_model_version, inspections.c.segmentation_threshold,
         inspections.c.segmentation_error_code, inspections.c.mask_artifact, inspections.c.masks,
+        inspections.c.forced_segmentation_requested_at,
         inspections.c.error_code, inspections.c.queued_at, inspections.c.started_at,
         inspections.c.classified_at, inspections.c.finished_at,
-    ).select_from(frames.join(inspections))
+    ).select_from(FRAME_SOURCE)
 
 
 def frame_view(frame):
-    frame_fields = ("source", "run_id", "sequence_no", "mime", "size_bytes", "width", "height", "received_at")
+    frame_fields = ("source", "line_id", "run_id", "sequence_no", "mime", "size_bytes", "width", "height",
+                    "received_at", "sheet_id", "batch_id", "captured_at")
     result_fields = ("inspection_id", "model_version", "threshold", "probability", "segmentation_status",
                      "segmentation_model_version", "segmentation_threshold", "segmentation_error_code",
+                     "forced_segmentation_requested_at",
                      "attempts", "error_code", "queued_at", "started_at", "classified_at", "finished_at")
     masks = [
         {**mask, "url": f"/api/frames/{frame['id']}/masks/{mask['class_id']}"}
@@ -246,13 +279,16 @@ def frame_view(frame):
     }
 
 
-def readable_frame(conn, user_id, frame_id):
-    accessible_run = select(runs.c.id).join(user_line_access, user_line_access.c.line_id == runs.c.line_id)
-    accessible_run = accessible_run.where(user_line_access.c.user_id == user_id)
-    frame = conn.execute(frame_query().where(
-        frames.c.id == frame_id,
-        or_(frames.c.uploaded_by == user_id, frames.c.run_id.in_(accessible_run)),
-    )).mappings().one_or_none()
+def frame_access(user_id, *, include_uploads=True):
+    line_access = runs.c.line_id.in_(assigned_lines(user_id))
+    return or_(frames.c.uploaded_by == user_id, line_access) if include_uploads else line_access
+
+
+def readable_frame(conn, user_id, frame_id, *, lock=False):
+    query = frame_query().where(frames.c.id == frame_id, frame_access(user_id))
+    if lock:
+        query = query.with_for_update(of=inspections)
+    frame = conn.execute(query).mappings().one_or_none()
     if frame is None:
         raise ApiError(404, "frame_not_found")
     return frame
@@ -266,7 +302,7 @@ def list_line_queue(
 ):
     with request.app.state.engine.connect() as conn:
         access_for(conn, user["id"], line_id)
-        rows = conn.execute(frame_query().join(runs, runs.c.id == frames.c.run_id).where(
+        rows = conn.execute(frame_query().where(
             runs.c.line_id == line_id, inspections.c.status.in_(("queued", "processing")),
         ).order_by(
             (inspections.c.status == "processing").desc(),
@@ -300,10 +336,106 @@ def list_uploads(
         return [frame_view(row) for row in rows]
 
 
-@router.get("/frames/{frame_id}", response_model=FrameView)
+def force_eligible(frame):
+    return (
+        frame["probability"] is not None
+        and frame["inspection_status"] in ("completed", "failed")
+        and frame["segmentation_status"] not in ("pending", "completed")
+    )
+
+
+def recommendation(frame):
+    if frame["inspection_status"] in ("queued", "processing"):
+        return "pending"
+    probability = frame["probability"]
+    if (frame["inspection_status"] == "failed" or probability is None
+            or probability >= frame["threshold"] or any(mask["area_pixels"] for mask in frame["masks"] or [])):
+        return "review"
+    return "no_defect"
+
+
+def frame_details(conn, frame, user, settings):
+    _, (segmenter, _) = model_profile(conn, settings)
+    return {
+        **frame_view(frame),
+        "can_force_segmentation": (
+            user["can_force_segmentation"] and segmenter is not None and force_eligible(frame)
+        ),
+        "can_review": can_review(frame, user),
+        "recommendation": recommendation(frame),
+        "reviews": history(conn, frame["id"]),
+    }
+
+
+@router.get("/frames/{frame_id}", response_model=FrameDetails)
 def get_frame(frame_id: UUID, request: Request, user=Depends(current_user)):
     with request.app.state.engine.connect() as conn:
-        return frame_view(readable_frame(conn, user["id"], frame_id))
+        return frame_details(conn, readable_frame(conn, user["id"], frame_id), user, request.app.state.settings)
+
+
+@router.put("/frames/{frame_id}/review", response_model=FrameDetails, dependencies=[Depends(enforce_origin)])
+def review_frame(frame_id: UUID, body: ReviewInput, request: Request, user=Depends(current_user)):
+    settings = request.app.state.settings
+    with request.app.state.engine.begin() as conn:
+        user = lock_active_user(conn, user["id"])
+        if user["role"] != "engineer":
+            raise ApiError(403, "engineer_required")
+        frame = readable_frame(conn, user["id"], frame_id, lock=True)
+        if not can_review(frame, user):
+            raise ApiError(409, "review_unavailable")
+        previous = conn.execute(select(engineering_reviews).where(engineering_reviews.c.frame_id == frame_id)
+                                .order_by(engineering_reviews.c.revision.desc()).limit(1)).mappings().one_or_none()
+        revision = previous["revision"] if previous else 0
+        comment = body.comment or None
+        if body.expected_revision != revision:
+            if (previous and previous["reviewer_id"] == user["id"] and previous["decision"] == body.decision
+                    and previous["comment"] == comment and revision == body.expected_revision + 1):
+                return frame_details(conn, frame, user, settings)
+            raise ApiError(409, "review_changed")
+        conn.execute(engineering_reviews.insert().values(
+            frame_id=frame_id, revision=revision + 1, reviewer_id=user["id"], decision=body.decision,
+            comment=comment, created_at=datetime.now(UTC),
+        ))
+        record_event(conn, user["id"], "engineering_review", frame_id, revision=revision + 1, decision=body.decision,
+                     previous=previous["decision"] if previous else None)
+        return frame_details(conn, frame, user, settings)
+
+
+@router.post("/frames/{frame_id}/segmentation", status_code=202, response_model=FrameDetails,
+             dependencies=[Depends(enforce_origin)])
+def force_segmentation(frame_id: UUID, request: Request, user=Depends(operator), key: str = Depends(request_key)):
+    settings = request.app.state.settings
+    with request.app.state.engine.begin() as conn:
+        user = require_operator(lock_active_user(conn, user["id"]))
+        if not user["can_force_segmentation"]:
+            raise ApiError(403, "force_segmentation_forbidden")
+        frame = readable_frame(conn, user["id"], frame_id, lock=True)
+        inspection_id = frame["inspection_id"]
+        now = datetime.now(UTC)
+        registration = conn.scalar(insert(segmentation_requests).values(
+            user_id=user["id"], request_key=key, inspection_id=inspection_id, requested_at=now,
+        ).on_conflict_do_nothing().returning(segmentation_requests.c.inspection_id))
+        if registration is None:
+            prior = conn.scalar(select(segmentation_requests.c.inspection_id).where(
+                segmentation_requests.c.user_id == user["id"], segmentation_requests.c.request_key == key,
+            ))
+            if prior != inspection_id:
+                raise ApiError(409, "idempotency_conflict")
+            return frame_details(conn, frame, user, settings)
+        if frame["segmentation_status"] in ("pending", "completed"):
+            return frame_details(conn, frame, user, settings)
+        if not force_eligible(frame):
+            raise ApiError(409, "classification_not_ready")
+        _, (version, threshold) = model_profile(conn, settings)
+        if version is None:
+            raise ApiError(503, "segmenter_unavailable")
+        conn.execute(update(inspections).where(inspections.c.id == inspection_id).values(
+            status="queued", segmentation_status="pending", segmentation_attempts=0,
+            segmentation_model_version=version, segmentation_threshold=threshold, forced_segmentation_requested_at=now,
+            available_at=now, finished_at=None, error_code=None, segmentation_error_code=None,
+        ))
+        record_event(conn, user["id"], "segmentation_requested", frame_id, model_version=version)
+        return frame_details(conn, readable_frame(conn, user["id"], frame_id), user, settings)
 
 
 @router.get("/frames/{frame_id}/image")

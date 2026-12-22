@@ -1,9 +1,11 @@
 import logging
 import signal
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from shutil import rmtree
 from threading import Event, Thread
+from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy import and_, case, or_, select, update
@@ -15,6 +17,7 @@ from .config import Settings
 from .db import connect, frames, inspections
 from .inference import ImageDecodeError
 from .masks import mask_directory, save_masks
+from .registry import assigned_model, model_profile, sync_registry
 from .segmenter import SegmentationModelError, Segmenter
 
 logger = logging.getLogger(__name__)
@@ -93,16 +96,13 @@ def fail_segmentation(engine, settings, job, code, *, retryable):
                        job["id"], values["status"], attempts, code)
 
 
-def segment(engine, settings, segmenter, job):
-    if segmenter is None or job["segmentation_model_version"] != settings.segmentation_model_version:
-        fail_segmentation(engine, settings, job, "assigned_model_unavailable", retryable=False)
-        return
-
+def segment(engine, settings, get_segmenter, job):
     done = Event()
     renewal = Thread(target=keep_segmentation_lease, args=(engine, settings, job, done), name="segmentation-lease")
     renewal.start()
     try:
         try:
+            segmenter = get_segmenter(job["segmentation_model_version"])
             masks = segmenter.predict(settings.originals / job["path"], job["segmentation_threshold"])
         except (FileNotFoundError, ImageDecodeError) as error:
             code = "original_missing" if isinstance(error, FileNotFoundError) else "decode_failed"
@@ -136,16 +136,20 @@ def segment(engine, settings, segmenter, job):
         renewal.join()
 
 
-def process(engine, settings, classifier, segmenter, job):
+def process(engine, settings, get_classifier, get_segmenter, job):
     if job["segmentation_status"] == "pending":
-        segment(engine, settings, segmenter, job)
+        segment(engine, settings, get_segmenter, job)
         return
 
     probability = None
     error_code = None
     retryable = False
-    if job["model_version"] != settings.model_version:
+    try:
+        classifier = get_classifier(job["model_version"])
+    except Exception as error:
+        logger.warning("inspection=%s classifier_load_error=%s", job["id"], type(error).__name__)
         error_code = "assigned_model_unavailable"
+        retryable = True
     else:
         try:
             probability = classifier.predict(settings.originals / job["path"])
@@ -166,7 +170,7 @@ def process(engine, settings, classifier, segmenter, job):
                 "segmentation_status": "pending", "segmentation_attempts": 1,
             }
             if save_with_lease(engine, job, lease_until=now + timedelta(seconds=settings.lease_seconds), **checkpoint):
-                segment(engine, settings, segmenter, {**job, **checkpoint})
+                segment(engine, settings, get_segmenter, {**job, **checkpoint})
             return
         segmentation = "skipped_below_threshold" if probability < job["threshold"] else "unavailable"
         values = {"status": "completed", "probability": probability,
@@ -182,28 +186,43 @@ def process(engine, settings, classifier, segmenter, job):
 
 
 def process_inspections(engine, settings, shutdown):
-    classifier = None
-    segmenter = None
-    if settings.segmentation_model_sha256 is not None:
-        segmenter = Segmenter(settings.segmentation_model_path, settings.segmentation_model_sha256)
+    @lru_cache(maxsize=2)
+    def get_classifier(version):
+        return Classifier(*assigned_model(settings, "classifier", version))
+
+    @lru_cache(maxsize=2)
+    def get_segmenter(version):
+        path, digest = assigned_model(settings, "segmenter", version)
+        if not path.is_file():
+            raise SegmentationModelError("Assigned model file is missing")
+        return Segmenter(path, digest)
+
+    next_readiness_check = 0.0
+    ready = False
     while not shutdown.is_set():
-        if classifier is None:
-            try:
-                classifier = Classifier(settings.model_path, settings.model_sha256)
-            except Exception as error:
-                logger.warning("classification_model_unavailable: %s", error)
-                shutdown.wait(3)
-                continue
-            logger.info("classification_model_ready version=%s", settings.model_version)
         try:
+            if monotonic() >= next_readiness_check:
+                next_readiness_check = monotonic() + 2
+                with engine.connect() as conn:
+                    active, _ = model_profile(conn, settings)
+                try:
+                    get_classifier(active[0])
+                    ready = True
+                except Exception as error:
+                    ready = False
+                    logger.warning("classification_model_unavailable: %s", type(error).__name__)
+                    READY_FILE.unlink(missing_ok=True)
             job = claim(engine, settings)
-            READY_FILE.touch()
+            if ready:
+                READY_FILE.touch()
             if job is None:
                 shutdown.wait(0.25)
             else:
-                process(engine, settings, classifier, segmenter, job)
+                process(engine, settings, get_classifier, get_segmenter, job)
         except SQLAlchemyError as error:
             logger.warning("inspection_database_error=%s", type(error).__name__)
+            ready = False
+            next_readiness_check = 0.0
             READY_FILE.unlink(missing_ok=True)
             shutdown.wait(1)
 
@@ -224,6 +243,7 @@ def main():
         Thread(target=control_line, args=(engine, settings, line_id, shutdown), name=line_id)
         for line_id in settings.lines
     ]
+    controllers.append(Thread(target=sync_registry, args=(engine, settings, shutdown), name="registry"))
     READY_FILE.unlink(missing_ok=True)
     for controller in controllers:
         controller.start()

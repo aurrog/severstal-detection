@@ -4,7 +4,7 @@ import { errorMessage } from "../api/http";
 
 type Load<T> = (signal: AbortSignal) => Promise<T>;
 
-export function usePolling<T>(load: Load<T>) {
+export function usePolling<T>(load: Load<T>, interval: number | false = 3000) {
   const [result, setResult] = useState<{ load: Load<T>; data?: T; error?: string }>();
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
@@ -25,7 +25,7 @@ export function usePolling<T>(load: Load<T>) {
           }));
         }
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(() => void update(), 3000);
+        if (!controller.signal.aborted && interval !== false) timer = setTimeout(() => void update(), interval);
       }
     }
     void update();
@@ -33,20 +33,20 @@ export function usePolling<T>(load: Load<T>) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [load, revision]);
+  }, [load, revision, interval]);
 
   return { data: result?.load === load ? result.data : undefined, error: result?.load === load ? result.error : undefined, refresh };
 }
 
 const PAGE_SIZE = 25;
 
-export function usePage<T>(fetchPage: PageRequest<T>) {
+export function usePage<T>(fetchPage: PageRequest<T>, interval?: number | false) {
   const [index, setIndex] = useState(0);
   const load = useCallback(
     (signal: AbortSignal) => fetchPage(index * PAGE_SIZE, PAGE_SIZE + 1, signal),
     [fetchPage, index],
   );
-  const { data, error } = usePolling(load);
+  const { data, error } = usePolling(load, interval);
   return {
     items: data?.slice(0, PAGE_SIZE),
     error,

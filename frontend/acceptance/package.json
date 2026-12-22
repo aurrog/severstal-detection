@@ -1,0 +1,7 @@
+{
+  "name": "steelvision-browser-acceptance",
+  "private": true,
+  "dependencies": {
+    "playwright": "1.58.2"
+  }
+}

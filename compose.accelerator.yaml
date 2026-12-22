@@ -1,0 +1,5 @@
+services:
+  worker:
+    image: ${STEELVISION_ACCELERATOR_IMAGE:?Set a SteelVision worker image with a compatible accelerator runtime}
+    build: !reset null
+    gpus: all

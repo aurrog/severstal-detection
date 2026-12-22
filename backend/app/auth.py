@@ -10,13 +10,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 
 from .contracts import Account
-from .db import sessions, users
+from .db import sessions, user_line_access, users
 from .errors import ApiError
 
 COOKIE_NAME = "steelvision_session"
 AUTH_TAG = "Аутентификация"
 passwords = PasswordHasher()
 router = APIRouter(prefix="/api", tags=[AUTH_TAG])
+PUBLIC_ACCOUNT_FIELDS = (users.c.id, users.c.username, users.c.role, users.c.can_force_segmentation)
 
 
 class SignIn(BaseModel):
@@ -44,15 +45,45 @@ def current_user(request: Request):
         raise ApiError(401, "authentication_required")
     with request.app.state.engine.connect() as conn:
         user = conn.execute(
-            select(users.c.id, users.c.username).join(sessions).where(
+            select(*PUBLIC_ACCOUNT_FIELDS).join(sessions).where(
                 sessions.c.token_hash == token_hash(token),
                 sessions.c.revoked_at.is_(None),
                 sessions.c.expires_at > datetime.now(UTC),
+                users.c.deleted_at.is_(None),
             )
         ).mappings().one_or_none()
     if user is None:
         raise ApiError(401, "authentication_required")
     return user
+
+
+def require_operator(user):
+    if user["role"] != "operator":
+        raise ApiError(403, "operator_required")
+    return user
+
+
+def operator(user=Depends(current_user)):
+    return require_operator(user)
+
+
+def admin(user=Depends(current_user)):
+    if user["role"] != "admin":
+        raise ApiError(403, "admin_required")
+    return user
+
+
+def lock_active_user(conn, user_id, *, error_code="authentication_required"):
+    user = conn.execute(select(*PUBLIC_ACCOUNT_FIELDS).where(
+        users.c.id == user_id, users.c.deleted_at.is_(None),
+    ).with_for_update(read=True)).mappings().one_or_none()
+    if user is None:
+        raise ApiError(401, error_code)
+    return user
+
+
+def assigned_lines(user_id):
+    return select(user_line_access.c.line_id).where(user_line_access.c.user_id == user_id)
 
 
 def authenticate_line(
@@ -79,7 +110,7 @@ def login(credentials: SignIn, request: Request, response: Response):
     settings = request.app.state.settings
     with engine.connect() as conn:
         user = conn.execute(
-            select(users).where(users.c.username == credentials.username)
+            select(users).where(users.c.username == credentials.username, users.c.deleted_at.is_(None))
         ).mappings().one_or_none()
     try:
         passwords.verify(user["password_hash"] if user else request.app.state.dummy_hash, credentials.password)
@@ -91,6 +122,7 @@ def login(credentials: SignIn, request: Request, response: Response):
     token = token_urlsafe(32)
     lifetime = timedelta(hours=settings.session_hours)
     with engine.begin() as conn:
+        user = lock_active_user(conn, user["id"], error_code="invalid_credentials")
         old_token = request.cookies.get(COOKIE_NAME)
         if old_token and len(old_token) <= 128:
             conn.execute(
@@ -104,7 +136,7 @@ def login(credentials: SignIn, request: Request, response: Response):
         COOKIE_NAME, token, max_age=int(lifetime.total_seconds()), httponly=True,
         secure=settings.cookie_secure, samesite="lax",
     )
-    return {"id": user["id"], "username": user["username"]}
+    return {field.key: user[field.key] for field in PUBLIC_ACCOUNT_FIELDS}
 
 
 @router.get("/me", summary="Текущий пользователь", response_model=Account)

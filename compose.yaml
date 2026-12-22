@@ -22,6 +22,7 @@ x-backend-env: &backend-env
   ACTIVATION_WINDOW_SECONDS: ${ACTIVATION_WINDOW_SECONDS:-8}
   COMMAND_TIMEOUT_SECONDS: ${COMMAND_TIMEOUT_SECONDS:-3}
   JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-30}
+  MLFLOW_TRACKING_URI: http://mlflow:5000
 
 x-line: &line
   <<: *runtime
@@ -39,6 +40,25 @@ x-line-env: &line-env
   LINE_DELIVERY_GRACE_SECONDS: ${LINE_DELIVERY_GRACE_SECONDS:-6}
 
 services:
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.8.1
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --workers=1
+      - --allowed-hosts=mlflow:5000,localhost:*,127.0.0.1:*
+      - --backend-store-uri=sqlite:////data/mlflow/mlflow.db
+      - --artifacts-destination=/data/mlflow/artifacts
+    volumes:
+      - mlflow-data:/data/mlflow
+      - model-versions:/data/mlflow/artifacts/registered-models:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   db:
     image: postgres:17-bookworm
     environment:
@@ -62,6 +82,8 @@ services:
       OPERATOR_ONE_PASSWORD: ${OPERATOR_ONE_PASSWORD:?Set OPERATOR_ONE_PASSWORD}
       OPERATOR_TWO_USERNAME: ${OPERATOR_TWO_USERNAME:?Set OPERATOR_TWO_USERNAME}
       OPERATOR_TWO_PASSWORD: ${OPERATOR_TWO_PASSWORD:?Set OPERATOR_TWO_PASSWORD}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     depends_on:
       db:
         condition: service_healthy
@@ -78,6 +100,7 @@ services:
     volumes:
       - originals:/data/originals
       - masks:/data/masks:ro
+      - model-versions:/data/model-versions:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -90,10 +113,13 @@ services:
   worker:
     <<: *runtime
     command: ["python", "-m", "backend.app.worker"]
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      ORT_EXECUTION_PROVIDER: ${ORT_EXECUTION_PROVIDER:-CPUExecutionProvider}
     volumes:
       - originals:/data/originals:ro
       - masks:/data/masks
+      - model-versions:/data/model-versions
       - type: bind
         source: ${MODEL_FILE:?Set MODEL_FILE}
         target: /models/model.onnx
@@ -149,3 +175,5 @@ volumes:
   db-data:
   originals:
   masks:
+  model-versions:
+  mlflow-data:

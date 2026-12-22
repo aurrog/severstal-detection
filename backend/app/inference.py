@@ -1,4 +1,5 @@
-from hashlib import file_digest
+import os
+from hashlib import sha256
 from pathlib import Path
 
 import cv2
@@ -19,13 +20,18 @@ def decode_image(path: Path, flags: int) -> np.ndarray:
 
 
 def load_session(path: Path, expected_sha256: str, channels: int) -> ort.InferenceSession:
-    with path.open("rb") as handle:
-        if file_digest(handle, "sha256").hexdigest() != expected_sha256:
-            raise ValueError("Unexpected ONNX model hash")
+    model = path.read_bytes()
+    if sha256(model).hexdigest() != expected_sha256:
+        raise ValueError("Unexpected ONNX model hash")
 
+    provider = os.getenv("ORT_EXECUTION_PROVIDER", "CPUExecutionProvider")
+    if provider not in ort.get_available_providers():
+        raise ValueError(f"ONNX Runtime provider {provider} is unavailable")
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+    session = ort.InferenceSession(model, sess_options=options, providers=[provider])
+    if session.get_providers()[0] != provider:
+        raise ValueError(f"ONNX Runtime could not initialize {provider}")
     inputs = session.get_inputs()
     outputs = session.get_outputs()
     if (

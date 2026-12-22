@@ -6,15 +6,16 @@ import { App } from "./App";
 import type { Frame, Line, Run } from "./api/operations";
 import { AuthProvider } from "./context/AuthContext";
 
-const account = { id: "operator-id", username: "operator1" };
+const account = { id: "operator-id", username: "operator1", role: "operator", can_force_segmentation: false };
 const line: Line = {
   line_id: "line-1", name: "Линия 1", active_run: null, default_duration_seconds: 45, max_duration_seconds: 120,
 };
 const queuedFrame: Frame = {
-  frame_id: "frame-123", source: "line", run_id: "run-id", sequence_no: 2, received_at: "2026-12-03T08:00:00Z",
+  frame_id: "frame-123", source: "line", line_id: "line-1", run_id: "run-id", sequence_no: 2,
+  received_at: "2026-12-03T08:00:00Z", sheet_id: null, batch_id: null, captured_at: null,
   inspection: {
-    status: "queued", threshold: 0.5, probability: null, error_code: null, segmentation_status: null,
-    segmentation_error_code: null, masks: [],
+    status: "queued", model_version: "test-model", threshold: 0.5, probability: null, error_code: null,
+    segmentation_status: null, segmentation_error_code: null, forced_segmentation_requested_at: null, masks: [],
   },
 };
 
@@ -116,7 +117,8 @@ it("отправляет оригиналы и повторяет только �
       submitted.push({ name: file.name, key: new Headers(init.headers).get("Idempotency-Key") });
       if (submitted.length === 2) return Response.json({}, { status: 503 });
       const frame = {
-        ...queuedFrame, frame_id: `upload-${submitted.length}`, source: "manual" as const, sequence_no: null, run_id: null,
+        ...queuedFrame, frame_id: `upload-${submitted.length}`, source: "manual" as const, line_id: null,
+        sequence_no: null, run_id: null,
       };
       uploads.unshift(frame);
       return Response.json({ frame_id: frame.frame_id }, { status: 202 });
@@ -137,4 +139,68 @@ it("отправляет оригиналы и повторяет только �
   expect(submitted.map(({ name }) => name)).toEqual(["first.jpg", "second.png", "second.png"]);
   expect(submitted[1]?.key).toBeTruthy();
   expect(submitted[2]?.key).toBe(submitted[1]?.key);
+});
+
+it("показывает ручную сегментацию только по разрешению из карточки и обновляет её статус", async () => {
+  const belowThreshold: Frame = {
+    ...queuedFrame,
+    inspection: {
+      ...queuedFrame.inspection, status: "completed", probability: 0.3, segmentation_status: "skipped_below_threshold",
+    },
+  };
+  let queued = false;
+  mockApi((url, init) => {
+    if (url === "/api/me") return Response.json({ ...account, can_force_segmentation: true });
+    if (url === "/api/frames/frame-123/segmentation") {
+      expect(init?.method).toBe("POST");
+      expect(new Headers(init?.headers).get("Idempotency-Key")).toBeTruthy();
+      queued = true;
+      return Response.json({}, { status: 202 });
+    }
+    if (url === "/api/frames/frame-123") {
+      const inspection = queued ? { ...belowThreshold.inspection, status: "queued", segmentation_status: "pending" }
+        : belowThreshold.inspection;
+      return Response.json({ ...belowThreshold, inspection, can_force_segmentation: !queued,
+        can_review: false, recommendation: "no_defect", reviews: [] });
+    }
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const user = renderApp("/frames/frame-123");
+
+  await user.click(await screen.findByRole("button", { name: "Принудительно сегментировать" }));
+  expect(await screen.findByText(/Ожидается результат/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Принудительно сегментировать" })).not.toBeInTheDocument();
+  expect(screen.getByText(/30 %/)).toBeVisible();
+});
+
+it("удаляет только выбранный аккаунт после явного подтверждения", async () => {
+  const admin = { ...account, id: "admin-id", username: "admin", role: "admin", line_ids: [] };
+  const target = { ...account, line_ids: [] };
+  let deleted = false;
+  mockApi((url, init) => {
+    if (url === "/api/me") return Response.json(admin);
+    if (url === "/api/admin/users") return Response.json({
+      users: deleted ? [admin] : [admin, target], lines: {},
+    });
+    if (url === "/api/admin/users/operator-id" && init?.method === "DELETE") {
+      deleted = true;
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const user = renderApp("/users");
+  const ownSummary = await screen.findByText("admin · Администратор", { selector: "summary" });
+  await user.click(ownSummary);
+  expect(within(ownSummary.parentElement!).queryByRole("button", { name: "Удалить аккаунт" })).not.toBeInTheDocument();
+
+  await user.click(screen.getByText("operator1 · Оператор", { selector: "summary" }));
+  await user.click(screen.getByRole("button", { name: "Удалить аккаунт" }));
+  await user.click(screen.getByRole("button", { name: "Отмена" }));
+  expect(deleted).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Удалить аккаунт" }));
+  await user.click(screen.getByRole("button", { name: "Подтвердить удаление" }));
+
+  expect(await screen.findByText("Аккаунт operator1 удалён.")).toBeVisible();
+  await waitFor(() => expect(screen.queryByText("operator1 · Оператор", { selector: "summary" })).not.toBeInTheDocument());
+  expect(screen.getByText("admin · Администратор", { selector: "summary" })).toBeVisible();
 });

@@ -1,9 +1,11 @@
-import { useCallback } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { getFrame, getLineQueue, getLineRuns, getLines, getRun, getRunFrames, imageUrl } from "../api/operations";
+import { forceSegmentation, getFrame, getLineQueue, getLineRuns, getLines, getRun, getRunFrames } from "../api/operations";
+import { ApiError, errorMessage, requestKey } from "../api/http";
 import type { PageRequest, Frame, Run } from "../api/operations";
 import { FrameList, PageControls } from "../components/Tables";
-import { formatDate, formatPercent, inspectionLabels, runLabels, runReasons, segmentationLabels } from "../lib/labels";
+import { EngineeringReview, ImageLayers } from "../components/EngineerCard";
+import { formatDate, formatPercent, inspectionLabels, recommendationLabels, runLabels, runReasons, segmentationLabels } from "../lib/labels";
 import { usePage, usePolling } from "../lib/polling";
 
 function RunHistory({ fetchPage }: { fetchPage: PageRequest<Run> }) {
@@ -105,9 +107,32 @@ export function RunPage() {
 export function FramePage() {
   const { frameId = "" } = useParams();
   const load = useCallback((signal: AbortSignal) => getFrame(frameId, signal), [frameId]);
-  const { data: frame, error } = usePolling(load);
+  const { data: frame, error, refresh } = usePolling(load);
+  const [forcing, setForcing] = useState(false);
+  const [forceError, setForceError] = useState("");
+  const [accepted, setAccepted] = useState(false);
+  const forceKey = useRef<string | null>(null);
   const result = frame?.inspection;
   const back = frame?.run_id ? `/runs/${frame.run_id}` : frame ? "/uploads" : "/";
+
+  async function segment() {
+    if (forcing || !frame?.can_force_segmentation) return;
+    forceKey.current ??= requestKey();
+    setForcing(true);
+    setForceError("");
+    setAccepted(false);
+    try {
+      await forceSegmentation(frameId, forceKey.current);
+      forceKey.current = null;
+      setAccepted(true);
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status < 500) forceKey.current = null;
+      setForceError(errorMessage(failure));
+    } finally {
+      refresh();
+      setForcing(false);
+    }
+  }
 
   return (
     <>
@@ -118,23 +143,30 @@ export function FramePage() {
       {frame && result && (
         <>
           <p>{frame.source === "manual" ? "Ручная загрузка" : "Производственная линия"} · {formatDate(frame.received_at)}</p>
-          <img className="original" src={imageUrl(frame.frame_id)} alt="Исходный снимок" />
+          {(frame.sheet_id || frame.batch_id || frame.captured_at) && (
+            <dl className="counts">
+              {frame.sheet_id && <div><dt>Лист</dt><dd>{frame.sheet_id}</dd></div>}
+              {frame.batch_id && <div><dt>Партия</dt><dd>{frame.batch_id}</dd></div>}
+              {frame.captured_at && <div><dt>Время съёмки</dt><dd>{formatDate(frame.captured_at)}</dd></div>}
+            </dl>
+          )}
+          <ImageLayers frame={frame} />
           <p>Статус проверки: {inspectionLabels[result.status]}</p>
           {result.error_code && <p>Код ошибки: {result.error_code}</p>}
           {result.probability !== null && <p>
             Вероятность дефекта: {formatPercent(result.probability)} · Порог: {formatPercent(result.threshold)}
           </p>}
+          <p className="model-version">Версия классификатора: {result.model_version}</p>
+          <p>Рекомендация модели: {recommendationLabels[frame.recommendation]}</p>
           {result.segmentation_status && <p>Сегментация: {segmentationLabels[result.segmentation_status]}</p>}
+          {result.forced_segmentation_requested_at && <p>Запрошена вручную {formatDate(result.forced_segmentation_requested_at)}</p>}
+          {frame.can_force_segmentation && <button type="button" disabled={forcing} onClick={() => void segment()}>
+            {forcing ? "Отправка…" : "Принудительно сегментировать"}
+          </button>}
+          {accepted && <p role="status">Запрос на сегментацию принят.</p>}
+          {forceError && <p role="alert">{forceError}</p>}
           {result.segmentation_error_code && <p>Код ошибки сегментации: {result.segmentation_error_code}</p>}
-          {result.masks.length > 0 && (
-            <ul>
-              {result.masks.map((mask) => (
-                <li key={mask.class_id}>
-                  <a href={mask.url}>Маска класса {mask.class_id}</a> ({mask.area_pixels.toLocaleString("ru-RU")} пикс.)
-                </li>
-              ))}
-            </ul>
-          )}
+          {frame.line_id && <EngineeringReview frame={frame} refresh={refresh} />}
         </>
       )}
     </>
