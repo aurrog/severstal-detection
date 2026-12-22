@@ -12,3 +12,7 @@ ml/data
 
 .env
 .env.mvp
+
+# Local agent instructions
+/AGENT.md
+/AGENTS.md
